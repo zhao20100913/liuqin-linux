@@ -20,10 +20,21 @@ mainline.
 
 ## Status
 
-Phase 0 — building the device tree and a first Image against mainline **v7.4-rc6**.
+- ✅ **2026-12-15**: mainline **v7.4-rc6** + liuqin DTS/config 编译通过 →
+  Release [`v0.1-mainline-v7.4-rc6`](https://github.com/zhao20100913/liuqin-linux/releases/tag/v0.1-mainline-v7.4-rc6)
+  （Image 63.7 MB、DTB 124 KB、modules.tar.zst 6.3 MB、kernel.release）。
+- 修过的坑：主线没有 `iris`/`camcc` 等节点 → 构建时从 7.3.6 取 `sm8450.dtsi`
+  并套上 kit 的节点补丁（`dts/sm8450.dtsi.patch`）。
+- ⚠️ 只证明能编译；**没有在真机启动过**。liuqin DTS 用到的不少驱动
+  （ktz8866 背光、nanosic、q6apm 麦克风等）还只在 kit 的 7.3.6 里有，
+  主线真正启动还需要把它们补进来。
 
-Expect that the kit DTS references bindings/drivers that only exist in kit's 7.3.6
-tree; failures there are the work list for the next iterations.
+下一步（按优先级）：
+
+1. 真机试启动 v0.1（配合 `package-chroma.sh` 或 boot.img 打包）看卡在哪；
+2. 把 kit 里仍在主线缺失的驱动逐个搬过来：
+   ktz8866 背光 → drm/msm 显示 → audio (q6apm/wcd938x) → ath11k → 触控/笔；
+3. 每搬一个就在 workflow 里编译 + verify。
 
 ## Building
 
