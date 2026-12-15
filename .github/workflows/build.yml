@@ -114,7 +114,7 @@ jobs:
           set -euxo pipefail
           TAG="${{ inputs.release_tag }}"
           if [ -z "$TAG" ] && [ "${{ github.event_name }}" = "push" ]; then
-            TAG="v0.1-mainline-${{ inputs.kernel_tag || 'v7.4-rc6' }}"
+            TAG="v0.2-mainline-${{ inputs.kernel_tag || 'v7.4-rc6' }}"
           fi
           if [ -z "$TAG" ]; then echo "没有 release_tag，跳过发布"; exit 0; fi
           cd out

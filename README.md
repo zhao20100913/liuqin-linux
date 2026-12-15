@@ -20,9 +20,12 @@ mainline.
 
 ## Status
 
-- ✅ **2026-12-15**: mainline **v7.4-rc6** + liuqin DTS/config 编译通过 →
-  Release [`v0.1-mainline-v7.4-rc6`](https://github.com/zhao20100913/liuqin-linux/releases/tag/v0.1-mainline-v7.4-rc6)
-  （Image 63.7 MB、DTB 124 KB、modules.tar.zst 6.3 MB、kernel.release）。
+- ✅ **2026-12-15**: v0.1 —— mainline **v7.4-rc6** + liuqin DTS/config 编译通过。
+- ✅ **2026-12-16**: v0.2 —— 把 kit 的 liuqin 驱动移植进主线树并编进内核：
+  `pinctrl-sm8475`、`nt36523` 触控、`hid-nanosic`（键盘/笔）、
+  `SENSORS_FPC1020_SPI`（指纹 SPI 传输）、`PHY_QCOM_I2C_EUSB2_REPEATER`。
+  Release [`v0.2-mainline-v7.4-rc6`](https://github.com/zhao20100913/liuqin-linux/releases/tag/v0.2-mainline-v7.4-rc6)。
+- ⏸ 暂缓：`qseecom`（依赖 kit 对 `qcom_scm` 的扩展，需要先移植那段核心改动）。
 - 修过的坑：主线没有 `iris`/`camcc` 等节点 → 构建时从 7.3.6 取 `sm8450.dtsi`
   并套上 kit 的节点补丁（`dts/sm8450.dtsi.patch`）。
 - ⚠️ 只证明能编译；**没有在真机启动过**。liuqin DTS 用到的不少驱动
