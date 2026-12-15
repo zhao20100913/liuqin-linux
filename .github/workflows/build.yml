@@ -74,7 +74,7 @@ jobs:
         run: |
           set -euxo pipefail
           bash scripts/apply-liuqin-drivers.sh "$PWD/linux"
-          ls linux/drivers/input/touchscreen/nt36523 linux/drivers/tee/qseecom
+          ls linux/drivers/input/touchscreen/nt36523 linux/drivers/pinctrl/qcom/pinctrl-sm8475.c linux/drivers/hid/hid-nanosic.c
 
       - name: 配置
         run: |
