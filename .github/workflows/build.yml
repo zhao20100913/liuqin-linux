@@ -1,0 +1,98 @@
+name: build
+
+# 用主线内核 + 从 liuqin-linux-kit 拿来的 DTS/配置编译 liuqin 内核。
+# 第一步先把 DTB 编出来（编不过就是 manifest 的待办清单）；
+# 编得过再编 Image / modules，并按 ChromaOS 的布局打包 modules.tar.zst。
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_tag:
+        description: "主线内核 tag（v7.4-rc6 等）"
+        required: false
+        default: "v7.4-rc6"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  LINUX_REPO: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 工具链
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev python3 rsync cpio xz-utils zstd kmod device-tree-compiler
+          df -h /
+
+      - name: 取主线内核
+        run: |
+          set -euxo pipefail
+          TAG="${{ inputs.kernel_tag || 'v7.4-rc6' }}"
+          echo "kernel tag: $TAG"
+          git clone --depth 1 --branch "$TAG" "$LINUX_REPO" linux ||
+            { echo "取 $TAG 失败，改用 linux stable 源"; \
+              git clone --depth 1 --branch "$TAG" \
+                https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git linux; }
+          head -4 linux/Makefile
+
+      - name: 放入 liuqin DTS
+        run: |
+          set -euxo pipefail
+          cp dts/sm8475.dtsi dts/sm8475-xiaomi-liuqin.dts linux/arch/arm64/boot/dts/qcom/
+          # 注册到 qcom 的 dtb 列表（主线里没有这个板子）
+          grep -q 'sm8475-xiaomi-liuqin.dtb' linux/arch/arm64/boot/dts/qcom/Makefile \
+            || echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8475-xiaomi-liuqin.dtb' \
+                 >> linux/arch/arm64/boot/dts/qcom/Makefile
+          tail -3 linux/arch/arm64/boot/dts/qcom/Makefile
+
+      - name: 配置
+        run: |
+          set -euxo pipefail
+          cp config/linux-7.3-preserve.config linux/.config
+          for f in native-display.config debian.config custom-zram.config; do
+            cat "config/$f" >> linux/.config
+          done
+          make -C linux ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          grep -E '^CONFIG_ARCH_QCOM|^CONFIG_ARM64|^CONFIG_BACKLIGHT_KTZ8866' linux/.config | head
+
+      - name: 编译 DTB（先过这一关）
+        run: |
+          set -euxo pipefail
+          make -C linux -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            qcom/sm8475-xiaomi-liuqin.dtb 2>&1 | tail -60
+
+      - name: 编译 Image + modules
+        run: |
+          set -euxo pipefail
+          make -C linux -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image modules
+          make -C linux -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            INSTALL_MOD_PATH="$PWD/modroot" INSTALL_MOD_STRIP=1 modules_install
+          KVER=$(make -s -C linux ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelrelease)
+          echo "KVER=$KVER"
+          mkdir -p out
+          cp linux/arch/arm64/boot/Image out/
+          cp linux/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dtb out/
+          tar --zstd -cf out/modules.tar.zst -C modroot/lib/modules .
+          printf '%s\n' "$KVER" > out/kernel.release
+          ls -lh out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: liuqin-mainline-kernel
+          if-no-files-found: warn
+          path: |
+            out/Image
+            out/sm8475-xiaomi-liuqin.dtb
+            out/modules.tar.zst
+            out/kernel.release
