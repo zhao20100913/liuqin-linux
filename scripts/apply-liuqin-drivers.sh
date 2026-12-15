@@ -5,7 +5,7 @@ set -euo pipefail
 LINUX="${1:?usage: $0 <linux-dir>}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-cp -a "$ROOT/drivers/." "$LINUX/"
+cp -a "$ROOT/drivers/." "$LINUX/drivers/"
 
 for f in "$ROOT"/register/*.txt; do
   rel="$(basename "$f" .txt | sed 's/__/\//g')"
