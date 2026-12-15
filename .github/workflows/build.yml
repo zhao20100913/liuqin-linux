@@ -88,6 +88,10 @@ jobs:
             patch -p1 --batch --forward --fuzz=3 < "$GITHUB_WORKSPACE/patches/qcom-scm-qseecom.patch" || true
             find . -name '*.rej' | head
           fi
+          # qseecom 用到的 TEE 实现 ID，主线 tee.h 只到 QTEE=4
+          grep -q 'TEE_IMPL_ID_QSEECOM' include/uapi/linux/tee.h || \
+            sed -i '/^#define TEE_IMPL_ID_QTEE/a #define TEE_IMPL_ID_QSEECOM\t5' include/uapi/linux/tee.h
+          grep -n 'TEE_IMPL_ID' include/uapi/linux/tee.h | head
 
       - name: 配置
         run: |
