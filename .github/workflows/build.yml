@@ -10,11 +10,15 @@ on:
         description: "主线内核 tag（v7.4-rc6 等）"
         required: false
         default: "v7.4-rc6"
+      release_tag:
+        description: "非空则发布到该 Release（push 时自动用 v0.1-mainline-<kernel_tag>）"
+        required: false
+        default: ""
   push:
     branches: [main]
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   LINUX_REPO: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
@@ -95,6 +99,29 @@ jobs:
           tar --zstd -cf out/modules.tar.zst -C modroot/lib/modules .
           printf '%s\n' "$KVER" > out/kernel.release
           ls -lh out
+
+      - name: 发布 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ] && [ "${{ github.event_name }}" = "push" ]; then
+            TAG="v0.1-mainline-${{ inputs.kernel_tag || 'v7.4-rc6' }}"
+          fi
+          if [ -z "$TAG" ]; then echo "没有 release_tag，跳过发布"; exit 0; fi
+          cd out
+          cp "$GITHUB_WORKSPACE/README.md" README.md
+          sha256sum Image sm8475-xiaomi-liuqin.dtb modules.tar.zst kernel.release > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "${{ github.repository }}" \
+                 --title "liuqin mainline kernel ${{ inputs.kernel_tag || 'v7.4-rc6' }}" \
+                 --notes "主线内核 ${{ inputs.kernel_tag || 'v7.4-rc6' }} + liuqin DTS/配置（来自 liuqin-linux-kit）。
+          产物：Image、sm8475-xiaomi-liuqin.dtb、modules.tar.zst（ChromaOS 布局 <kver>/…）、kernel.release。
+          只验证了能编译，尚未在真机启动。"
+          gh release upload "$TAG" Image sm8475-xiaomi-liuqin.dtb modules.tar.zst kernel.release SHA256SUMS.txt README.md \
+            -R "${{ github.repository }}" --clobber
 
       - uses: actions/upload-artifact@v4
         if: always()
