@@ -49,6 +49,16 @@ jobs:
         run: |
           set -euxo pipefail
           cp dts/sm8475.dtsi dts/sm8475-xiaomi-liuqin.dts linux/arch/arm64/boot/dts/qcom/
+          # liuqin DTS 引用了 kit 加进 sm8450.dtsi 的节点（iris/camcc/…），主线没有。
+          # 取 7.3.6 的 sm8450.dtsi（kit 的补丁基线）+ kit 的那段改动，替换进去。
+          curl -fsSL --retry 4 \
+            "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/plain/arch/arm64/boot/dts/qcom/sm8450.dtsi?h=v7.3.6" \
+            -o /tmp/sm8450.base.dtsi
+          mkdir -p /tmp/sb/arch/arm64/boot/dts/qcom
+          cp /tmp/sm8450.base.dtsi /tmp/sb/arch/arm64/boot/dts/qcom/sm8450.dtsi
+          ( cd /tmp/sb && patch -p1 < "$GITHUB_WORKSPACE/dts/sm8450.dtsi.patch" )
+          cp /tmp/sb/arch/arm64/boot/dts/qcom/sm8450.dtsi linux/arch/arm64/boot/dts/qcom/sm8450.dtsi
+          grep -n "iris: video-codec" linux/arch/arm64/boot/dts/qcom/sm8450.dtsi | head -2
           # 注册到 qcom 的 dtb 列表（主线里没有这个板子）
           grep -q 'sm8475-xiaomi-liuqin.dtb' linux/arch/arm64/boot/dts/qcom/Makefile \
             || echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8475-xiaomi-liuqin.dtb' \
