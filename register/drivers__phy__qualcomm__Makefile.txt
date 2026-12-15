@@ -1,0 +1,1 @@
+obj-$(CONFIG_PHY_QCOM_I2C_EUSB2_REPEATER) += phy-qcom-i2c-eusb2-repeater.o

@@ -70,6 +70,12 @@ jobs:
                  >> linux/arch/arm64/boot/dts/qcom/Makefile
           tail -3 linux/arch/arm64/boot/dts/qcom/Makefile
 
+      - name: 铺 liuqin 驱动
+        run: |
+          set -euxo pipefail
+          bash scripts/apply-liuqin-drivers.sh "$PWD/linux"
+          ls linux/drivers/input/touchscreen/nt36523 linux/drivers/tee/qseecom
+
       - name: 配置
         run: |
           set -euxo pipefail

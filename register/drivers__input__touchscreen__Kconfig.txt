@@ -1,0 +1,3 @@
+source "drivers/input/touchscreen/nt36523/Kconfig"
+
+

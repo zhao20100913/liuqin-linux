@@ -1,0 +1,1 @@
+obj-$(CONFIG_HID_NANOSIC)	+= hid-nanosic.o

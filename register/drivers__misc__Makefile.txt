@@ -1,0 +1,1 @@
+obj-$(CONFIG_SENSORS_FPC1020_SPI) += fpc1264_spi_diag.o
