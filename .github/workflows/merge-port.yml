@@ -139,6 +139,33 @@ jobs:
           git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/qcom-scm-qseecom.patch" || \
             echo "qcom-scm patch 未完全应用"
 
+      - name: 合并头文件增量（kit 相对 7.3.6 的 diff 套到 7.4 头文件）
+        run: |
+          set -euxo pipefail
+          cd linux74
+          python3 - <<'PY'
+          import subprocess, pathlib, shutil
+          K=pathlib.Path("../linux736"); T=pathlib.Path(".")
+          heads=["include/drm/drm_panel.h","include/drm/drm_bridge.h","include/drm/drm_mipi_dsi.h",
+                 "include/linux/pwrseq/provider.h","include/drm/drm_of.h"]
+          for f in heads:
+              tf=T/f
+              if not tf.exists(): continue
+              kd=subprocess.run(["git","-C",str(K),"diff","--",f],capture_output=True).stdout
+              if not kd: continue
+              td=pathlib.Path("/tmp/hdr"); shutil.rmtree(td, ignore_errors=True)
+              (td/f).parent.mkdir(parents=True, exist_ok=True)
+              (td/f).write_bytes(tf.read_bytes())
+              pf=pathlib.Path("/tmp/hdr.diff"); pf.write_bytes(kd)
+              rr=subprocess.run(["patch","-p1","--batch","--forward","--fuzz=3","-r","-","-i",str(pf)],
+                                cwd=str(td), capture_output=True)
+              rejs=list(td.rglob("*.rej"))
+              if rr.returncode==0 and not rejs:
+                  tf.write_bytes((td/f).read_bytes()); print("headers patched:", f)
+              else:
+                  print("headers patch failed (keep 7.4):", f, "rc", rr.returncode, "rej", len(rejs))
+          PY
+
       - name: 试编译（收集错误）
         run: |
           set -euo pipefail
