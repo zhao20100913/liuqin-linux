@@ -94,6 +94,13 @@ jobs:
           print("merged:",merged,"copied:",copied,"conflicts:",len(conflicts),"skipped:",len(missing))
           for p,n in conflicts[:60]: print("CONFLICT", n, p)
           open("/tmp/conflicts.txt","w").write("\n".join(p for p,_ in conflicts))
+          det=[]
+          for p,n in conflicts:
+              lines=(K/p).read_text(errors="replace").splitlines()
+              for i,l in enumerate(lines):
+                  if l.startswith("<<<<<<<"): det.append(f"=== {p} :: {i+1} mark")
+          print("冲突标记行数:", len(det))
+          for d in det[:40]: print(d)
           PY
 
       - name: 试编译（收集错误）
@@ -106,6 +113,11 @@ jobs:
           done
           scripts/config --file .config -d LOCALVERSION_AUTO
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig >/dev/null 2>&1 || true
-          make -k ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image dtbs modules > /tmp/build.log 2>&1 || true
-          echo "=== error 行数 ==="; grep -c 'error:' /tmp/build.log || true
-          echo "=== 前 50 个 error ==="; grep 'error:' /tmp/build.log | head -50
+          set +e
+          make -k ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image dtbs modules > /tmp/build.log 2>&1
+          echo "make exit: $?"
+          echo "=== error 行数 ==="; grep -c 'error:' /tmp/build.log
+          echo "=== build.log 尾部 ==="; tail -25 /tmp/build.log
+          echo "=== 前 40 个 error ==="; grep 'error:' /tmp/build.log | head -40
+          ls -l arch/arm64/boot/Image arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dtb 2>&1 | head
+          exit 0
