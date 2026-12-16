@@ -1013,3 +1013,58 @@ index 7ff43967251..9bf163a0e0c 100644
  int mipi_dsi_attach(struct mipi_dsi_device *dsi);
  int mipi_dsi_detach(struct mipi_dsi_device *dsi);
  int devm_mipi_dsi_attach(struct device *dev, struct mipi_dsi_device *dsi);
+diff --git a/include/drm/drm_panel.h b/include/drm/drm_panel.h
+index b87323443f4..7c8faa83090 100644
+--- a/include/drm/drm_panel.h
++++ b/include/drm/drm_panel.h
+@@ -144,6 +144,18 @@ struct drm_panel_funcs {
+ 	 * Allows panels to create panels-specific debugfs files.
+ 	 */
+ 	void (*debugfs_init)(struct drm_panel *panel, struct dentry *root);
++
++	/**
++	 * @post_backlight_enable:
++	 *
++	 * Optional panel activation after a successful DRM-controlled backlight
++	 * enable. Deferred panels reach this only after first-frame completion.
++	 * Called in sleepable context with backlight_lock held; must not reenter
++	 * panel enable/disable or backlight updates. Return zero or a negative
++	 * error. A deferred failure keeps the generation pending for retry.
++	 * This does not intercept userspace brightness adjustments.
++	 */
++	int (*post_backlight_enable)(struct drm_panel *panel);
+ };
+ 
+ struct drm_panel_follower_funcs {
+@@ -221,6 +233,22 @@ struct drm_panel {
+ 	 */
+ 	struct backlight_device *backlight;
+ 
++	/**
++	 * @backlight_after_first_frame:
++	 *
++	 * Defer the backlight until the display driver confirms a transmitted
++	 * frame. Only opt in with a display driver providing the completion
++	 * notification. Panel enable must not depend on the backlight being on.
++	 */
++	bool backlight_after_first_frame;
++
++	/** @backlight_lock: Serializes deferred completion and backlight off. */
++	struct mutex backlight_lock;
++	/** @backlight_pending: A first-frame completion is required. */
++	bool backlight_pending;
++	/** @backlight_cookie: Nonzero enable generation; stale completions are ignored. */
++	unsigned int backlight_cookie;
++
+ 	/**
+ 	 * @funcs:
+ 	 *
+@@ -331,6 +359,8 @@ void drm_panel_prepare(struct drm_panel *panel);
+ void drm_panel_unprepare(struct drm_panel *panel);
+ 
+ void drm_panel_enable(struct drm_panel *panel);
++unsigned int drm_panel_get_first_frame_cookie(struct drm_panel *panel);
++void drm_panel_complete_first_frame(struct drm_panel *panel, unsigned int cookie);
+ void drm_panel_disable(struct drm_panel *panel);
+ 
+ int drm_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector);
