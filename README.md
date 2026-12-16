@@ -45,3 +45,28 @@ mainline.
 
 Push to `main` or run the `build` workflow manually with a `kernel_tag`. Artifacts:
 `Image`, `sm8475-xiaomi-liuqin.dtb`, `modules.tar.zst` (ChromaOS layout).
+
+
+## 全量驱动移植（kit 100 补丁 → 主线 v7.4-rc6）当前状态
+
+路线：以 v7.3.6 为基线，把 kit 打完 100 个补丁的树与主线 v7.4-rc6 逐文件三方合并
+（`.github/workflows/merge-port.yml`）。
+
+- 274 个改动文件：166 自动合并、54 新文件直接拷、26 有冲突、1 跳过
+- 冲突策略：保留主线 7.4 文件（API 新），只把 kit 的增量补丁干净套上去；
+  显示栈文件改用已在增量路线验证过的 `patches/display.patch`
+- 试编译剩余错误：**41 个**（从最初 fuzz 套的 885 个降下来）
+
+剩余错误集中在 kit 对 7.3.6 头文件做的扩展，7.4 变了：
+
+| 文件/API | 问题 |
+| --- | --- |
+| `include/drm/drm_panel.h` | `drm_panel_funcs.{prepare,apply}_live_refresh`、`recover_touch`、`finish_touch_recovery` |
+| `include/drm/drm_bridge.h` | `drm_panel_bridge_live_refresh_{begin,end,apply}`、`drm_bridge_is_panel`、`get_first_frame_cookie`、`complete_first_frame` |
+| `include/drm/drm_mipi_dsi.h` | `mipi_dsi_host_ops.get_refresh_rate`、`MIPI_DSI_MODE_LIVE_VFP` |
+| `include/linux/pwrseq/provider.h` | `pwrseq_target_data.set_retention` |
+| `drivers/media/i2c/imx596.c` | v4l2 subdev 回调多了 `client_info` 参数 |
+| `drivers/gpu/drm/msm/dp/*` | `msm_dp_panel_get` 签名、`struct msm_dp.audio_enabled` |
+
+这些是真正的“API 漂移”手工活，下一步：把这些头文件的 kit 增量逐条并进 7.4 头文件，
+或者给使用方（panel 驱动 / dpu 编码器 / nt36523 触控）改写 7.4 风格的调用。
