@@ -90,11 +90,21 @@ jobs:
                                capture_output=True)
               res=r.stdout
               if r.returncode!=0:
-                  # 逐文件策略：drm_panel.h 取 kit 侧（它给 kit 面板驱动加了字段，
-                  # 是纯增量）；其余保留主线侧，7.4 的新 API 不能被老代码换掉。
-                  if p == "include/drm/drm_panel.h":
-                      shutil.copy2(kf, tf)
-                  else:
+                  # 冲突回退：把 kit 相对 7.3.6 的 diff 用 fuzz 套到 7.4 文件上；
+                  # 成功就用（保留 7.4 的新 API），失败就保留主线原文件。
+                  kd=subprocess.run(["git","-C",str(K),"diff","--",p],capture_output=True).stdout
+                  fixed=False
+                  if kd:
+                      td=pathlib.Path("/tmp/patched"); shutil.rmtree(td, ignore_errors=True)
+                      (td/p).parent.mkdir(parents=True, exist_ok=True)
+                      (td/p).write_bytes(ours_bytes)
+                      pf=pathlib.Path("/tmp/onep.diff"); pf.write_bytes(kd)
+                      rr=subprocess.run(["patch","-p1","--batch","--forward","--fuzz=3","-r","-","-i",str(pf)],
+                                        cwd=str(td), capture_output=True)
+                      rejs=list(td.rglob("*.rej"))
+                      if rr.returncode==0 and not rejs:
+                          tf.write_bytes((td/p).read_bytes()); fixed=True
+                  if not fixed:
                       tf.write_bytes(ours_bytes)
                   conflicts.append((p, r.returncode))
               else:
