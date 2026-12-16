@@ -119,5 +119,6 @@ jobs:
           echo "=== error 行数 ==="; grep -c 'error:' /tmp/build.log
           echo "=== build.log 尾部 ==="; tail -25 /tmp/build.log
           echo "=== 前 40 个 error ==="; grep 'error:' /tmp/build.log | head -40
+          echo "=== *** 错误 ==="; grep -n '\*\*\*\|Error [0-9]' /tmp/build.log | head -30
           ls -l arch/arm64/boot/Image arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dtb 2>&1 | head
           exit 0
