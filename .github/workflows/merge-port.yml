@@ -90,10 +90,20 @@ jobs:
                                capture_output=True)
               res=r.stdout
               if r.returncode!=0:
-                  # 冲突时：drm_panel.h 取 kit 侧（纯增量字段）；其余保留主线 7.4 文件
-                  if p == "include/drm/drm_panel.h":
-                      shutil.copy2(kf, tf)
-                  else:
+                  # 冲突时：先把 kit 的 diff 严格套到 7.4 文件上（无 fuzz，不成功就放弃），
+                  # 这样 7.4 的新 API 和 kit 的增量能共存。
+                  kd=subprocess.run(["git","-C",str(K),"diff","--",p],capture_output=True).stdout
+                  fixed=False
+                  if kd:
+                      td=pathlib.Path("/tmp/patched"); shutil.rmtree(td, ignore_errors=True)
+                      (td/p).parent.mkdir(parents=True, exist_ok=True)
+                      (td/p).write_bytes(ours_bytes)
+                      pf=pathlib.Path("/tmp/onep.diff"); pf.write_bytes(kd)
+                      rr=subprocess.run(["patch","-p1","--batch","--forward","-r","-","-i",str(pf)],
+                                        cwd=str(td), capture_output=True)
+                      if rr.returncode==0 and not list(td.rglob("*.rej")):
+                          tf.write_bytes((td/p).read_bytes()); fixed=True
+                  if not fixed:
                       tf.write_bytes(ours_bytes)
                   conflicts.append((p, r.returncode))
               else:
