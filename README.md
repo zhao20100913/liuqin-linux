@@ -70,3 +70,10 @@ Push to `main` or run the `build` workflow manually with a `kernel_tag`. Artifac
 
 这些是真正的“API 漂移”手工活，下一步：把这些头文件的 kit 增量逐条并进 7.4 头文件，
 或者给使用方（panel 驱动 / dpu 编码器 / nt36523 触控）改写 7.4 风格的调用。
+
+试过用 fuzz 把头文件整套套到 7.4 上：错误反而从 41 涨到 960（hunk 错位），已回退。
+所以这部分只能逐条手工合并，不能自动化。
+
+**当前可交付的构建**是 `build.yml`（增量路线，编得过、有 Release）：
+v0.2-mainline-v7.4-rc6，已含 DTS + pinctrl-sm8475 + nt36523 触控 + hid-nanosic +
+fpc1020 + eUSB2 中继 + qseecom + 显示栈（nt36532 面板 / dsi / drm_panel 字段）。
