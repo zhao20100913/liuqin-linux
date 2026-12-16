@@ -1,0 +1,1423 @@
+diff --git a/drivers/gpu/drm/drm_panel.c b/drivers/gpu/drm/drm_panel.c
+index f8f6082e637..50f35b96929 100644
+--- a/drivers/gpu/drm/drm_panel.c
++++ b/drivers/gpu/drm/drm_panel.c
+@@ -67,6 +67,10 @@ static void drm_panel_init(struct drm_panel *panel, struct device *dev,
+ 	INIT_LIST_HEAD(&panel->list);
+ 	INIT_LIST_HEAD(&panel->followers);
+ 	mutex_init(&panel->follower_lock);
++	mutex_init(&panel->backlight_lock);
++	panel->backlight_after_first_frame = false;
++	panel->backlight_pending = false;
++	panel->backlight_cookie = 0;
+ 	panel->dev = dev;
+ 	panel->funcs = funcs;
+ 	panel->connector_type = connector_type;
+@@ -230,13 +234,28 @@ void drm_panel_unprepare(struct drm_panel *panel)
+ }
+ EXPORT_SYMBOL(drm_panel_unprepare);
+ 
++static int drm_panel_enable_backlight(struct drm_panel *panel)
++{
++	int ret;
++
++	if (!panel->backlight)
++		return 0;
++	ret = backlight_enable(panel->backlight);
++	if (ret < 0)
++		return ret;
++	if (panel->funcs && panel->funcs->post_backlight_enable)
++		return panel->funcs->post_backlight_enable(panel);
++	return 0;
++}
++
+ /**
+  * drm_panel_enable - enable a panel
+  * @panel: DRM panel
+  *
+  * Calling this function will cause the panel display drivers to be turned on
+- * and the backlight to be enabled. Content will be visible on screen after
+- * this call completes. This function cannot fail (as it is called from the
++ * and normally enables its backlight. Opted-in panels keep the backlight off
++ * until drm_panel_complete_first_frame(). This function cannot fail (as it is
++ * called from the
+  * enable call chain). There will always be a call to drm_panel_disable()
+  * afterwards.
+  */
+@@ -260,12 +279,25 @@ void drm_panel_enable(struct drm_panel *panel)
+ 		if (ret < 0)
+ 			goto exit;
+ 	}
++	mutex_lock(&panel->backlight_lock);
+ 	panel->enabled = true;
++	if (panel->backlight_after_first_frame && panel->backlight) {
++		if (!++panel->backlight_cookie)
++			++panel->backlight_cookie;
++		panel->backlight_pending = true;
++		dev_info(panel->dev, "backlight awaiting first frame: cycle %u\n",
++			 panel->backlight_cookie);
++		mutex_unlock(&panel->backlight_lock);
++		goto notify_followers;
++	}
+ 
+-	ret = backlight_enable(panel->backlight);
++	ret = drm_panel_enable_backlight(panel);
+ 	if (ret < 0)
+ 		DRM_DEV_INFO(panel->dev, "failed to enable backlight: %d\n",
+ 			     ret);
++	mutex_unlock(&panel->backlight_lock);
++
++notify_followers:
+ 
+ 	list_for_each_entry(follower, &panel->followers, list) {
+ 		if (!follower->funcs->panel_enabled)
+@@ -282,6 +314,63 @@ void drm_panel_enable(struct drm_panel *panel)
+ }
+ EXPORT_SYMBOL(drm_panel_enable);
+ 
++/**
++ * drm_panel_get_first_frame_cookie - snapshot a pending backlight generation
++ * @panel: DRM panel
++ *
++ * Return: Nonzero cookie if enabled and awaiting a first frame, zero otherwise.
++ * The caller must obtain this cookie before waiting for pixel transmission.
++ */
++unsigned int drm_panel_get_first_frame_cookie(struct drm_panel *panel)
++{
++	unsigned int cookie = 0;
++
++	if (!panel || !panel->backlight_after_first_frame)
++		return 0;
++
++	mutex_lock(&panel->backlight_lock);
++	if (panel->enabled && panel->backlight_pending)
++		cookie = panel->backlight_cookie;
++	mutex_unlock(&panel->backlight_lock);
++	return cookie;
++}
++EXPORT_SYMBOL(drm_panel_get_first_frame_cookie);
++
++/**
++ * drm_panel_complete_first_frame - enable backlight after pixel transmission
++ * @panel: DRM panel
++ * @cookie: Generation captured before waiting for a successfully sent frame
++ *
++ * Call in sleepable context, after kickoff and successful TX completion.
++ * Disable cancels pending work; a later enable gets a different cookie.
++ * A failed backlight update remains pending for a later completed frame.
++ */
++void drm_panel_complete_first_frame(struct drm_panel *panel, unsigned int cookie)
++{
++	int ret;
++
++	if (!panel || !cookie || !panel->backlight_after_first_frame)
++		return;
++
++	mutex_lock(&panel->backlight_lock);
++	if (!panel->enabled || !panel->backlight_pending ||
++	    panel->backlight_cookie != cookie)
++		goto unlock;
++
++	ret = drm_panel_enable_backlight(panel);
++	if (ret < 0) {
++		dev_err_ratelimited(panel->dev,
++			"failed to enable backlight after first frame: %d\n", ret);
++		goto unlock;
++	}
++	panel->backlight_pending = false;
++	dev_info(panel->dev, "backlight enabled after first frame: cycle %u\n",
++		 cookie);
++unlock:
++	mutex_unlock(&panel->backlight_lock);
++}
++EXPORT_SYMBOL(drm_panel_complete_first_frame);
++
+ /**
+  * drm_panel_disable - disable a panel
+  * @panel: DRM panel
+@@ -324,17 +413,22 @@ void drm_panel_disable(struct drm_panel *panel)
+ 				 follower->funcs->panel_disabling, ret);
+ 	}
+ 
++	mutex_lock(&panel->backlight_lock);
++	panel->backlight_pending = false;
+ 	ret = backlight_disable(panel->backlight);
+ 	if (ret < 0)
+ 		DRM_DEV_INFO(panel->dev, "failed to disable backlight: %d\n",
+ 			     ret);
++	mutex_unlock(&panel->backlight_lock);
+ 
+ 	if (panel->funcs && panel->funcs->disable) {
+ 		ret = panel->funcs->disable(panel);
+ 		if (ret < 0)
+ 			goto exit;
+ 	}
++	mutex_lock(&panel->backlight_lock);
+ 	panel->enabled = false;
++	mutex_unlock(&panel->backlight_lock);
+ 
+ exit:
+ 	mutex_unlock(&panel->follower_lock);
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index b292dfd266d..47ce6f7d34a 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -8,6 +8,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/err.h>
+ #include <linux/interrupt.h>
++#include <linux/iopoll.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+@@ -24,6 +25,7 @@
+ #include <drm/drm_of.h>
+ 
+ #include "dsi.h"
++#include "dsi_cmd_batch.h"
+ #include "dsi.xml.h"
+ #include "sfpb.xml.h"
+ #include "dsi_cfg.h"
+@@ -946,6 +948,7 @@ static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mod
+ 	u32 pkt_per_line;
+ 	u32 eol_byte_num;
+ 	u32 bytes_per_pkt;
++	u32 slice_per_pkt = msm_host->dsc_slice_per_pkt ?: 1;
+ 
+ 	/* first calculate dsc parameters and then program
+ 	 * compress mode registers
+@@ -953,10 +956,23 @@ static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mod
+ 	slice_per_intf = dsc->slice_count;
+ 
+ 	total_bytes_per_intf = dsc->slice_chunk_size * slice_per_intf;
+-	bytes_per_pkt = dsc->slice_chunk_size * msm_host->dsc_slice_per_pkt;
++
++	if (slice_per_pkt > slice_per_intf ||
++	    slice_per_intf % slice_per_pkt) {
++		drm_warn_once(msm_host->dev,
++			      "invalid DSC slices per packet: %u/%u\n",
++			      slice_per_pkt, slice_per_intf);
++		slice_per_pkt = 1;
++	}
++
++	bytes_per_pkt = dsc->slice_chunk_size * slice_per_pkt;
+ 
+ 	eol_byte_num = total_bytes_per_intf % 3;
+-	pkt_per_line = slice_per_intf / msm_host->dsc_slice_per_pkt;
++
++	/*
++	 * Each packet carries slice_per_pkt adjacent slices.
++	 */
++	pkt_per_line = slice_per_intf / slice_per_pkt;
+ 
+ 	if (is_cmd_mode) /* packet data type */
+ 		reg = DSI_COMMAND_COMPRESSION_MODE_CTRL_STREAM0_DATATYPE(MIPI_DSI_DCS_LONG_WRITE);
+@@ -1110,10 +1126,9 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+ 		if (!msm_host->dsc)
+ 			wc = hdisplay * mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8 + 1;
+ 		else
+-			/*
+-			 * When DSC is enabled, WC = slice_chunk_size * slice_per_pkt + 1.
+-			 */
+-			wc = msm_host->dsc->slice_chunk_size * msm_host->dsc_slice_per_pkt + 1;
++			/* WC = slice_chunk_size * slice_per_pkt + 1 */
++			wc = msm_host->dsc->slice_chunk_size *
++			     (msm_host->dsc_slice_per_pkt ?: 1) + 1;
+ 
+ 		dsi_write(msm_host, REG_DSI_CMD_MDP_STREAM0_CTRL,
+ 			DSI_CMD_MDP_STREAM0_CTRL_WORD_COUNT(wc) |
+@@ -1724,7 +1739,9 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
+ 	msm_host->mode_flags = dsi->mode_flags;
+ 	if (dsi->dsc) {
+ 		msm_host->dsc = dsi->dsc;
+-		if (dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)
++		if (dsi->dsc_slice_per_pkt)
++			msm_host->dsc_slice_per_pkt = dsi->dsc_slice_per_pkt;
++		else if (dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)
+ 			msm_host->dsc_slice_per_pkt = dsi->dsc->slice_count;
+ 		else
+ 			msm_host->dsc_slice_per_pkt = 1;
+@@ -1787,10 +1804,37 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
+ 	return ret;
+ }
+ 
++static ssize_t dsi_host_transfer_batch(struct mipi_dsi_host *host,
++				       const struct mipi_dsi_msg *msgs, size_t count)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++	int ret;
++
++	if (!msm_host->power_on)
++		return -EINVAL;
++	ret = dsi_cmd_batch_validate(msgs, count, msm_host->tx_size);
++	if (ret < 0)
++		return ret;
++	mutex_lock(&msm_host->cmd_mutex);
++	ret = msm_dsi_manager_cmd_xfer_batch(msm_host->id, msgs, count);
++	mutex_unlock(&msm_host->cmd_mutex);
++	return ret;
++}
++
++static int dsi_host_panel_stage(struct mipi_dsi_host *host,
++				enum mipi_dsi_panel_stage stage)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++
++	return msm_dsi_manager_panel_stage(msm_host->id, stage);
++}
++
+ static const struct mipi_dsi_host_ops dsi_host_ops = {
+ 	.attach = dsi_host_attach,
+ 	.detach = dsi_host_detach,
+ 	.transfer = dsi_host_transfer,
++	.transfer_batch = dsi_host_transfer_batch,
++	.panel_stage = dsi_host_panel_stage,
+ };
+ 
+ /*
+@@ -2223,6 +2267,39 @@ int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
+ 	return dsi_cmds2buf_tx(msm_host, msg);
+ }
+ 
++int msm_dsi_host_cmd_tx_batch(struct mipi_dsi_host *host,
++			      const struct mipi_dsi_msg *msgs, size_t count)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
++	size_t start = 0, next;
++	int payload, len, ret;
++	u8 *data;
++
++	payload = dsi_cmd_batch_validate(msgs, count, msm_host->tx_size);
++	if (payload < 0)
++		return payload;
++	while (start < count) {
++		data = cfg_hnd->ops->tx_buf_get(msm_host);
++		if (IS_ERR(data))
++			return PTR_ERR(data);
++		len = dsi_cmd_batch_pack(msgs, count, start, data, &next);
++		if (cfg_hnd->ops->tx_buf_put)
++			cfg_hnd->ops->tx_buf_put(msm_host);
++		if ((msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
++		    len > msm_host->mode->hdisplay *
++			mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8)
++			return -EMSGSIZE;
++		ret = dsi_cmd_dma_tx(msm_host, len);
++		if (ret < 0)
++			return ret;
++		if (ret != len)
++			return -EIO;
++		start = next;
++	}
++	return payload;
++}
++
+ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
+ 				const struct mipi_dsi_msg *msg)
+ {
+@@ -2454,6 +2531,29 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
+ 	return 0;
+ }
+ 
++/* Keep the command engine available for panel OFF and POST_OFF. */
++int msm_dsi_host_stop_video(struct mipi_dsi_host *host)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++	u32 value;
++	int ret;
++
++	if (!msm_host->power_on)
++		return -EIO;
++	value = dsi_read(msm_host, REG_DSI_CTRL);
++	dsi_write(msm_host, REG_DSI_CTRL, value & ~DSI_CTRL_VID_MODE_EN);
++	ret = read_poll_timeout(dsi_read, value,
++				!(value & DSI_STATUS0_VIDEO_MODE_ENGINE_BUSY),
++				1000, 50000, false, msm_host, REG_DSI_STATUS0);
++	/* Match the OEM busy-engine fallback, without resetting idle hosts. */
++	if (ret) {
++		dev_warn(&msm_host->pdev->dev, "Video stop timed out; reset host\n");
++		dsi_sw_reset(msm_host);
++	}
++	msm_host->enabled = false;
++	return 0;
++}
++
+ int msm_dsi_host_disable(struct mipi_dsi_host *host)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_manager.c b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+index 959daa88b1d..206f0ba387f 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+@@ -3,6 +3,11 @@
+  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/module.h>
++#include <linux/of_address.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++
+ #include "drm/drm_bridge_connector.h"
+ 
+ #include "msm_kms.h"
+@@ -29,6 +34,8 @@ struct msm_dsi_manager {
+ };
+ 
+ static struct msm_dsi_manager msm_dsim_glb;
++/* Serialize both hosts, so a read cannot disturb a bonded write group. */
++static DEFINE_MUTEX(dsi_cmd_lock);
+ 
+ #define IS_BONDED_DSI()		(msm_dsim_glb.is_bonded_dsi)
+ #define IS_SYNC_NEEDED()	(msm_dsim_glb.is_sync_needed)
+@@ -275,6 +282,241 @@ static void dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
+ 	dsi_mgr_phy_disable(id);
+ }
+ 
++/* Boot-only controls: all-off preserves the existing bridge path. */
++static bool liuqin_oem_video_order;
++module_param(liuqin_oem_video_order, bool, 0400);
++MODULE_PARM_DESC(liuqin_oem_video_order, "Start Liuqin video after panel ON/PPS");
++static bool liuqin_oem_shutdown_order;
++module_param(liuqin_oem_shutdown_order, bool, 0400);
++MODULE_PARM_DESC(liuqin_oem_shutdown_order, "Stop Liuqin video before panel OFF");
++static bool liuqin_oem_clk_gating;
++module_param(liuqin_oem_clk_gating, bool, 0400);
++MODULE_PARM_DESC(liuqin_oem_clk_gating, "Gate Liuqin pixels and master PHY");
++
++/* DISPCC MISC_CMD fields shared by the bonded pair, excluding MDP. */
++#define LIUQIN_DISP_CC_MISC_CMD	0xf000
++#define LIUQIN_DSI_GATING_MASK	((u32)GENMASK(10, 5))
++#define LIUQIN_DSI_GATING_ON	((u32)(BIT(5) | BIT(6) | BIT(9)))
++
++static struct {
++	bool active;
++	bool powered;
++	bool gated;
++	unsigned int video;
++} liuqin_dsi;
++
++static bool liuqin_dsi_requested(void)
++{
++	unsigned long required = MIPI_DSI_MODE_PANEL_STAGES |
++		MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
++		MIPI_DSI_CLOCK_NON_CONTINUOUS;
++	struct msm_dsi *dsi;
++	int i;
++
++	if (!(liuqin_oem_video_order || liuqin_oem_shutdown_order ||
++	      liuqin_oem_clk_gating) || !IS_BONDED_DSI() ||
++	    !IS_SYNC_NEEDED() || !IS_MASTER_DSI_LINK(DSI_CLOCK_MASTER))
++		return false;
++	for (i = 0; i < DSI_MAX; i++) {
++		dsi = dsi_mgr_get_dsi(i);
++		if (!dsi || !dsi->host ||
++		    !of_device_is_compatible(dsi->pdev->dev.of_node,
++					     "qcom,sm8450-dsi-ctrl") ||
++		    (msm_dsi_host_get_mode_flags(dsi->host) & required) != required)
++			return false;
++	}
++	return true;
++}
++
++static int liuqin_dsi_set_gating(bool on)
++{
++	struct device *dev = &dsi_mgr_get_dsi(DSI_CLOCK_MASTER)->pdev->dev;
++	struct of_phandle_args args;
++	struct platform_device *provider;
++	struct resource resource;
++	struct regmap *map;
++	int index, ret;
++
++	index = of_property_match_string(dev->of_node, "clock-names", "byte");
++	if (index < 0)
++		return index;
++	ret = of_parse_phandle_with_args(dev->of_node, "clocks",
++					 "#clock-cells", index, &args);
++	if (ret)
++		return ret;
++	if (!of_device_is_compatible(args.np, "qcom,sm8475-dispcc") ||
++	    of_address_to_resource(args.np, 0, &resource) ||
++	    resource_size(&resource) < LIUQIN_DISP_CC_MISC_CMD + sizeof(u32)) {
++		of_node_put(args.np);
++		return -ENODEV;
++	}
++	provider = of_find_device_by_node(args.np);
++	of_node_put(args.np);
++	if (!provider)
++		return -ENODEV;
++
++	/* Serialize with provider unbind; never cache a devm-owned regmap. */
++	device_lock(&provider->dev);
++	map = provider->dev.driver ? dev_get_regmap(&provider->dev, NULL) : NULL;
++	ret = map ? pm_runtime_resume_and_get(&provider->dev) : -ENODEV;
++	if (ret >= 0) {
++		ret = regmap_update_bits(map, LIUQIN_DISP_CC_MISC_CMD,
++					 LIUQIN_DSI_GATING_MASK,
++					 on ? LIUQIN_DSI_GATING_ON : 0);
++		pm_runtime_put(&provider->dev);
++	}
++	device_unlock(&provider->dev);
++	put_device(&provider->dev);
++	if (!ret)
++		dev_info(dev, "Liuqin DSI gating %s, mask %#x value %#x\n",
++			 on ? "on" : "off", LIUQIN_DSI_GATING_MASK,
++			 on ? LIUQIN_DSI_GATING_ON : 0);
++	return ret;
++}
++
++/* All helpers below run under dsi_cmd_lock, outside host cmd_mutex. */
++static int liuqin_dsi_video_start(void)
++{
++	int i, ret;
++
++	if (!liuqin_dsi.powered)
++		return -EIO;
++	for (i = 0; i < DSI_MAX; i++) {
++		if (liuqin_dsi.video & BIT(i))
++			continue;
++		ret = msm_dsi_host_enable(dsi_mgr_get_dsi(i)->host);
++		if (ret)
++			return ret;
++		liuqin_dsi.video |= BIT(i);
++	}
++	pr_info("Liuqin DSI: video pair started, after_pps=%u\n",
++		liuqin_oem_video_order);
++	return 0;
++}
++
++static int liuqin_dsi_video_stop(void)
++{
++	int i, ret;
++
++	for (i = 0; i < DSI_MAX; i++) {
++		if (!(liuqin_dsi.video & BIT(i)))
++			continue;
++		ret = msm_dsi_host_stop_video(dsi_mgr_get_dsi(i)->host);
++		if (ret)
++			return ret;
++		liuqin_dsi.video &= ~BIT(i);
++	}
++	return 0;
++}
++
++static int liuqin_dsi_power_off(void)
++{
++	struct msm_dsi *master = dsi_mgr_get_dsi(DSI_CLOCK_MASTER);
++	int i, id, ret;
++
++	if (!liuqin_dsi.powered)
++		return 0;
++	if (liuqin_dsi.gated) {
++		ret = liuqin_dsi_set_gating(false);
++		if (ret)
++			return ret; /* Keep clocks/rails until a safe retry. */
++		liuqin_dsi.gated = false;
++	}
++	for (i = 0; i < DSI_MAX; i++) {
++		msm_dsi_host_disable(dsi_mgr_get_dsi(i)->host);
++		msm_dsi_host_disable_irq(dsi_mgr_get_dsi(i)->host);
++	}
++	liuqin_dsi.video = 0;
++	msm_dsi_phy_pll_save_state(master->phy);
++	for (i = 0; i < DSI_MAX; i++) {
++		id = liuqin_oem_shutdown_order ? DSI_MAX - 1 - i : i;
++		msm_dsi_host_power_off(dsi_mgr_get_dsi(id)->host);
++	}
++	dsi_mgr_phy_disable(DSI_CLOCK_MASTER);
++	liuqin_dsi.powered = false;
++	pr_info("Liuqin DSI: link pair off, before_rails=%u\n",
++		liuqin_oem_shutdown_order);
++	return 0;
++}
++
++static int liuqin_dsi_power_on(struct drm_bridge *bridge)
++{
++	int ret;
++
++	if (liuqin_dsi.powered)
++		return -EBUSY;
++	liuqin_dsi.active = true;
++	liuqin_dsi.video = 0;
++	liuqin_dsi.gated = false;
++	if (liuqin_oem_clk_gating) {
++		ret = liuqin_dsi_set_gating(false);
++		if (ret)
++			return ret;
++	}
++	ret = dsi_mgr_bridge_power_on(bridge);
++	if (ret)
++		return ret;
++	liuqin_dsi.powered = true;
++	if (liuqin_oem_clk_gating) {
++		/* A failed write may be partial; require a clear before teardown. */
++		liuqin_dsi.gated = true;
++		ret = liuqin_dsi_set_gating(true);
++		if (ret)
++			goto fail;
++	}
++	pr_info("Liuqin DSI: command pair ready, video=%u shutdown=%u gating=%u\n",
++		liuqin_oem_video_order, liuqin_oem_shutdown_order,
++		liuqin_oem_clk_gating);
++	if (liuqin_oem_video_order)
++		return 0;
++	ret = liuqin_dsi_video_start();
++	if (!ret)
++		return 0;
++fail:
++	liuqin_dsi_power_off();
++	return ret;
++}
++
++int msm_dsi_manager_panel_stage(int id, enum mipi_dsi_panel_stage stage)
++{
++	int ret = 0;
++
++	if (id != DSI_CLOCK_MASTER || !liuqin_dsi_requested())
++		return 0;
++	mutex_lock(&dsi_cmd_lock);
++	if (!liuqin_dsi.active) {
++		ret = -EIO;
++		goto out;
++	}
++	switch (stage) {
++	case MIPI_DSI_PANEL_DEFER_OFF:
++		ret = liuqin_oem_shutdown_order && liuqin_dsi.powered;
++		break;
++	case MIPI_DSI_PANEL_PREPARED:
++		ret = liuqin_dsi_video_start();
++		break;
++	case MIPI_DSI_PANEL_DISABLING:
++		if (liuqin_oem_shutdown_order) {
++			ret = liuqin_dsi_video_stop();
++			if (!ret)
++				pr_info("Liuqin DSI: video stopped before panel OFF\n");
++		}
++		break;
++	case MIPI_DSI_PANEL_UNPREPARING:
++		if (liuqin_oem_shutdown_order)
++			ret = liuqin_dsi_power_off();
++		break;
++	case MIPI_DSI_PANEL_PREPARE_FAILED:
++		ret = liuqin_dsi_power_off();
++		break;
++	default:
++		ret = -EINVAL;
++	}
++out:
++	mutex_unlock(&dsi_cmd_lock);
++	return ret;
++}
++
+ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
+ 				      struct drm_atomic_commit *commit)
+ {
+@@ -291,6 +533,15 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
+ 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
+ 		return;
+ 
++	if (liuqin_dsi_requested()) {
++		mutex_lock(&dsi_cmd_lock);
++		ret = liuqin_dsi_power_on(bridge);
++		mutex_unlock(&dsi_cmd_lock);
++		if (ret)
++			dev_err(&msm_dsi->pdev->dev, "DSI staged power on: %d\n", ret);
++		return;
++	}
++
+ 	ret = dsi_mgr_bridge_power_on(bridge);
+ 	if (ret) {
+ 		dev_err(&msm_dsi->pdev->dev, "Power on failed: %d\n", ret);
+@@ -344,6 +595,17 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
+ 
+ 	DBG("id=%d", id);
+ 
++	if (liuqin_dsi.active) {
++		if (!IS_MASTER_DSI_LINK(id))
++			return;
++		mutex_lock(&dsi_cmd_lock);
++		ret = liuqin_dsi_power_off();
++		mutex_unlock(&dsi_cmd_lock);
++		if (ret)
++			dev_err(&msm_dsi->pdev->dev, "DSI staged power off: %d\n", ret);
++		return;
++	}
++
+ 	/*
+ 	 * Do nothing with the host if it is slave-DSI in case of bonded DSI.
+ 	 * It is safe to call dsi_mgr_phy_disable() here because a single PHY
+@@ -493,7 +755,8 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
+ 	return 0;
+ }
+ 
+-int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
++static int dsi_mgr_cmd_xfer(int id, const struct mipi_dsi_msg *msg,
++			    const struct mipi_dsi_msg *batch, size_t count)
+ {
+ 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+ 	struct msm_dsi *msm_dsi0 = dsi_mgr_get_dsi(DSI_0);
+@@ -510,8 +773,16 @@ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
+ 	 * when DSI_1 calls the cmd transfer function, no matter it happens
+ 	 * before or after DSI_0 cmd transfer.
+ 	 */
+-	if (need_sync && (id == DSI_0))
+-		return is_read ? msg->rx_len : msg->tx_len;
++	if (need_sync && id == DSI_0) {
++		size_t i;
++
++		if (!batch)
++			return msg->tx_len;
++		ret = 0;
++		for (i = 0; i < count; i++)
++			ret += batch[i].tx_len;
++		return ret;
++	}
+ 
+ 	if (need_sync && msm_dsi0) {
+ 		ret = msm_dsi_host_xfer_prepare(msm_dsi0->host, msg);
+@@ -527,8 +798,11 @@ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
+ 		goto restore_host0;
+ 	}
+ 
+-	ret = is_read ? msm_dsi_host_cmd_rx(host, msg) :
+-			msm_dsi_host_cmd_tx(host, msg);
++	if (batch)
++		ret = msm_dsi_host_cmd_tx_batch(host, batch, count);
++	else
++		ret = is_read ? msm_dsi_host_cmd_rx(host, msg) :
++				msm_dsi_host_cmd_tx(host, msg);
+ 
+ 	msm_dsi_host_xfer_restore(host, msg);
+ 
+@@ -539,6 +813,29 @@ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
+ 	return ret;
+ }
+ 
++int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
++{
++	int ret;
++
++	mutex_lock(&dsi_cmd_lock);
++	ret = dsi_mgr_cmd_xfer(id, msg, NULL, 0);
++	mutex_unlock(&dsi_cmd_lock);
++	return ret;
++}
++
++int msm_dsi_manager_cmd_xfer_batch(int id, const struct mipi_dsi_msg *msgs,
++				   size_t count)
++{
++	int ret;
++
++	if (!msgs || !count)
++		return -EINVAL;
++	mutex_lock(&dsi_cmd_lock);
++	ret = dsi_mgr_cmd_xfer(id, msgs, msgs, count);
++	mutex_unlock(&dsi_cmd_lock);
++	return ret;
++}
++
+ bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len)
+ {
+ 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+index 5d805a797ab..301dc86238a 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+@@ -8,6 +8,10 @@
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
+ #include <linux/iopoll.h>
++#include <linux/ctype.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_graph.h>
+ 
+ #include "dsi_phy.h"
+ #include "dsi.xml.h"
+@@ -138,7 +142,8 @@ static void dsi_pll_calc_dec_frac(struct dsi_pll_7nm *pll, struct dsi_pll_config
+ 	divider = fref * 2;
+ 
+ 	multiplier = 1 << FRAC_BITS;
+-	dec_multiple = div_u64(pll_freq * multiplier, divider);
++	/* Match round_rate and recover the same fractional divider on restore. */
++	dec_multiple = DIV_ROUND_CLOSEST_ULL(pll_freq * multiplier, divider);
+ 	dec = div_u64_rem(dec_multiple, multiplier, &frac);
+ 
+ 	if (pll->phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V4_0) {
+@@ -612,10 +617,26 @@ static int dsi_pll_7nm_clk_determine_rate(struct clk_hw *hw,
+ 					  struct clk_rate_request *req)
+ {
+ 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
++	u64 ref = VCO_REF_CLK_RATE * 2ULL;
++	u64 multiplier = 1ULL << FRAC_BITS;
++	u64 min_div, max_div, divider;
++
++	/* Report the rate represented by the hardware's 18-bit fraction. */
++	min_div = DIV_ROUND_UP_ULL((u64)pll_7nm->phy->cfg->min_pll_rate *
++				 multiplier, ref);
++	max_div = div64_u64((u64)pll_7nm->phy->cfg->max_pll_rate *
++			   multiplier, ref);
++	unsigned long rate = clamp(req->rate, pll_7nm->phy->cfg->min_pll_rate,
++		     pll_7nm->phy->cfg->max_pll_rate);
++	/*
++	 * Parent-rate-propagating dividers require a rate no higher than the
++	 * request. Include recalc_rate's sub-Hz truncation in this inverse,
++	 * so rounding an already representable integer-Hz rate is stable.
++	 */
++	divider = div64_u64(((u64)rate + 1) * multiplier - 1, ref);
++	divider = clamp(divider, min_div, max_div);
+ 
+-	req->rate = clamp_t(unsigned long, req->rate,
+-			    pll_7nm->phy->cfg->min_pll_rate, pll_7nm->phy->cfg->max_pll_rate);
+-
++	req->rate = div64_u64(divider * ref, multiplier);
+ 	return 0;
+ }
+ 
+@@ -957,6 +978,134 @@ static void dsi_phy_hw_v4_0_lane_settings(struct msm_dsi_phy *phy)
+ 	}
+ }
+ 
++static bool liuqin_oem_dphy_timing = true;
++module_param(liuqin_oem_dphy_timing, bool, 0444);
++MODULE_PARM_DESC(liuqin_oem_dphy_timing,
++		 "Use fixed-ROM PHY timings for known Liuqin panels at 1.007 GHz");
++
++static bool dsi_7nm_liuqin_panel_known(const char *args)
++{
++	static const char key[] = "msm_drm.dsi_display0=";
++	static const char * const names[] = {
++		"qcom,mdss_dsi_m81_36_02_0a_dualdsi_dsc_lcd_video",
++		"qcom,mdss_dsi_m81_42_02_0b_dualdsi_dsc_lcd_video",
++	};
++	unsigned int selected = 0;
++
++	if (!args)
++		return false;
++	while (*args) {
++		const char *end, *name, *colon;
++		unsigned int candidate = 0, i;
++		size_t length;
++
++		while (isspace((unsigned char)*args))
++			args++;
++		if (!*args)
++			break;
++		end = args;
++		while (*end && !isspace((unsigned char)*end))
++			end++;
++		if ((size_t)(end - args) < sizeof(key) - 1 ||
++		    strncmp(args, key, sizeof(key) - 1)) {
++			args = end;
++			continue;
++		}
++		name = args + sizeof(key) - 1;
++		colon = memchr(name, ':', end - name);
++		length = (colon ? colon : end) - name;
++		for (i = 0; i < ARRAY_SIZE(names); i++)
++			if (strlen(names[i]) == length && !strncmp(name, names[i], length))
++				candidate = i + 1;
++		if (!candidate || (selected && selected != candidate))
++			return false;
++		selected = candidate;
++		args = end;
++	}
++	return selected != 0;
++}
++
++/* ABL replaces the root compatible with qcom,cape-mtp. Identify the
++ * board-specific panel through its graph and this PHY's host phandle instead.
++ */
++static bool dsi_7nm_liuqin_phy_connected(struct msm_dsi_phy *phy)
++{
++	struct device_node *panel, *host, *host_phy;
++	bool connected;
++
++	if (!phy->pdev->dev.of_node)
++		return false;
++	for_each_compatible_node(panel, NULL, "xiaomi,liuqin-nt36532") {
++		if (!of_device_is_available(panel))
++			continue;
++		host = of_graph_get_remote_node(panel, phy->id, -1);
++		if (!host)
++			continue;
++		connected = false;
++		if (of_device_is_compatible(host, "qcom,sm8450-dsi-ctrl") &&
++		    of_property_read_bool(host, "qcom,dual-dsi-mode")) {
++			host_phy = of_parse_phandle(host, "phys", 0);
++			connected = host_phy == phy->pdev->dev.of_node;
++			of_node_put(host_phy);
++		}
++		of_node_put(host);
++		if (connected) {
++			of_node_put(panel);
++			return true;
++		}
++	}
++	return false;
++}
++
++/* OS2.0.6.0.VMYCNXM DTBO entry 15 supplies the same 14 bytes for both M81
++ * panels. Apply only the five differing PHY registers, at the audited rate.
++ * The private copy deliberately preserves the host's shared clock-out timers.
++ */
++static bool dsi_7nm_liuqin_oem_timing(struct msm_dsi_phy *phy,
++				      const struct msm_dsi_phy_clk_request *clk_req,
++				      struct msm_dsi_dphy_timing *out)
++{
++	const struct msm_dsi_dphy_timing *native = &phy->timing;
++	struct device_node *chosen;
++	const char *args;
++	bool known;
++
++	if (!liuqin_oem_dphy_timing || phy->cphy_mode || phy->id < 0 || phy->id > 1 ||
++	    phy->cfg->quirks != DSI_PHY_7NM_QUIRK_V4_3 ||
++	    clk_req->bitclk_rate < 1007031320UL ||
++	    clk_req->bitclk_rate > 1007033320UL ||
++	    !dsi_7nm_liuqin_phy_connected(phy))
++		return false;
++	chosen = of_find_node_by_path("/chosen");
++	if (!chosen)
++		return false;
++	known = !of_property_read_string(chosen, "bootargs", &args) &&
++		dsi_7nm_liuqin_panel_known(args);
++	of_node_put(chosen);
++	if (!known)
++		return false;
++	/* A changed calculator or mode must keep its own complete timing set. */
++	if (native->clk_zero != 0x22 || native->clk_prepare != 0x08 ||
++	    native->clk_trail != 0x0a || native->hs_exit != 0x25 ||
++	    native->hs_zero != 0x23 || native->hs_prepare != 0x09 ||
++	    native->hs_trail != 0x09 || native->hs_rqst != 0x06 ||
++	    native->shared_timings.clk_pre != 0x1f ||
++	    native->shared_timings.clk_post != 0x19 ||
++	    !native->shared_timings.byte_intf_clk_div_2 ||
++	    native->shared_timings.clk_pre_inc_by_2)
++		return false;
++	*out = *native;
++	out->clk_trail = 0x09;
++	out->hs_exit = 0x19;
++	out->hs_rqst = 0x09;
++	out->shared_timings.clk_pre = 0x1c;
++	out->shared_timings.clk_post = 0x0e;
++	dev_info(&phy->pdev->dev,
++		 "Liuqin OEM D-PHY timing applied: link %d, bitrate %lu\n",
++		 phy->id, clk_req->bitclk_rate);
++	return true;
++}
++
+ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 			      struct msm_dsi_phy_clk_request *clk_req)
+ {
+@@ -966,6 +1115,7 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 	u32 const timeout_us = 1000;
+ 	struct msm_dsi_dphy_timing *timing = &phy->timing;
+ 	struct dsi_pll_7nm *pll = phy->pll_data;
++	struct msm_dsi_dphy_timing oem_timing;
+ 	void __iomem *base = phy->base;
+ 	bool less_than_1500_mhz;
+ 	unsigned long flags;
+@@ -987,6 +1137,9 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 		return -EINVAL;
+ 	}
+ 
++	if (dsi_7nm_liuqin_oem_timing(phy, clk_req, &oem_timing))
++		timing = &oem_timing;
++
+ 	if (dsi_phy_hw_v4_0_is_pll_on(phy))
+ 		pr_warn("PLL turned on before configuring PHY\n");
+ 
+diff --git a/drivers/video/backlight/ktz8866.c b/drivers/video/backlight/ktz8866.c
+index 53c1301dbb8c5a58aec33c7f51d527705dc50dba..82f424c907ea88ccb1018d1f634bf040e9ca82e6 100644
+--- a/drivers/video/backlight/ktz8866.c
++++ b/drivers/video/backlight/ktz8866.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/backlight.h>
++#include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+@@ -13,6 +14,8 @@
+ #include <linux/of.h>
+ #include <linux/regmap.h>
+ 
++#include "ktz8866-liuqin-curve.h"
++
+ #define DEFAULT_BRIGHTNESS 1500
+ #define MAX_BRIGHTNESS 2047
+ #define REG_MAX 0x15
+@@ -33,8 +36,8 @@
+ #define FLAG 0x0F
+ #define BL_OPTION1 0x10
+ #define BL_OPTION2 0x11
+-#define PWM2DIG_LSBs 0x12
+-#define PWM2DIG_MSBs 0x13
++#define PWM2DIG_LSBS 0x12
++#define PWM2DIG_MSBS 0x13
+ #define BL_DIMMING 0x14
+ #define PWM_RAMP_TIME 0x15
+ 
+@@ -46,46 +49,175 @@
+ struct ktz8866 {
+ 	struct i2c_client *client;
+ 	struct regmap *regmap;
++	bool oem_curve;
+ 	bool led_on;
++	bool enable_state_valid;
++	u8 active_sink_mask;
++	u8 blanked_sink_mask;
++	u32 disable_delay_ms;
+ 	struct gpio_desc *enable_gpio;
+ };
+ 
++/* Reading FLAG clears latched faults; ordinary debug dumps must skip it. */
++static bool ktz8866_precious_reg(struct device *dev, unsigned int reg)
++{
++	return reg == FLAG;
++}
++
+ static const struct regmap_config ktz8866_regmap_config = {
+ 	.reg_bits = 8,
+ 	.val_bits = 8,
+ 	.max_register = REG_MAX,
++	.precious_reg = ktz8866_precious_reg,
+ };
+ 
++struct ktz8866 *ktz_b;
++
+ static int ktz8866_write(struct ktz8866 *ktz, unsigned int reg,
+ 			 unsigned int val)
+ {
+-	return regmap_write(ktz->regmap, reg, val);
++	int ret;
++
++	ret = regmap_write(ktz->regmap, reg, val);
++	if (ret)
++		return ret;
++	if (ktz_b)
++		return regmap_write(ktz_b->regmap, reg, val);
++	return 0;
++}
++
++static int ktz8866_set_brightness(struct ktz8866 *ktz, unsigned int brightness)
++{
++	bool on = brightness > 0;
++	bool transition = !ktz->enable_state_valid || ktz->led_on != on;
++	int ret;
++
++	if (brightness > MAX_BRIGHTNESS)
++		return -EINVAL;
++	if (transition) {
++		ret = ktz8866_write(ktz, BL_EN, on ?
++			BL_EN_BIT | ktz->active_sink_mask : ktz->blanked_sink_mask);
++		if (ret)
++			goto invalid;
++		if (!on && ktz->disable_delay_ms)
++			usleep_range(ktz->disable_delay_ms * 1000,
++				     ktz->disable_delay_ms * 1000 + 10);
++	}
++	ret = ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
++	if (ret)
++		goto invalid;
++	ret = ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xff);
++	if (ret)
++		goto invalid;
++	ktz->led_on = on;
++	ktz->enable_state_valid = true;
++	return 0;
++
++invalid:
++	/* A failed partial update may have changed BL_EN. Resend the requested
++	 * state on the next update, even if the requested direction reverses.
++	 */
++	ktz->enable_state_valid = false;
++	return ret;
++}
++
++static bool oem_brightness_curve = true;
++module_param(oem_brightness_curve, bool, 0444);
++MODULE_PARM_DESC(oem_brightness_curve, "Use the M81 logical brightness curve when selected by DT");
++
++static int ktz8866_map_brightness(struct ktz8866 *ktz, unsigned int level)
++{
++	unsigned int index;
++
++	if (!ktz->oem_curve)
++		return level <= MAX_BRIGHTNESS ? (int)level : -EINVAL;
++	if (level > 4095)
++		return -EINVAL;
++	/* Exact M81 two-piece index, followed by the ROM's nonlinear table. */
++	if (level <= 2047)
++		index = 1700 * level / 2047;
++	else
++		index = 1700 + 347 * (level - 2048) / 2047;
++	return liuqin_bl_curve[index];
++}
++
++static unsigned int ktz8866_default_brightness(struct ktz8866 *ktz)
++{
++	/* Both scales request raw code 1500: avoid a brightness jump on upgrade. */
++	return ktz->oem_curve ? 510 : DEFAULT_BRIGHTNESS;
++}
++
++static ssize_t default_brightness_show(struct device *dev,
++				       struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n",
++			  ktz8866_default_brightness(bl_get_data(to_backlight_device(dev))));
++}
++static DEVICE_ATTR_RO(default_brightness);
++
++static ssize_t brightness_curve_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct ktz8866 *ktz = bl_get_data(to_backlight_device(dev));
++
++	return sysfs_emit(buf, "%s\n", ktz->oem_curve ? "liuqin-oem" : "linear");
++}
++static DEVICE_ATTR_RO(brightness_curve);
++
++static int ktz8866_read_level(struct backlight_device *bl, bool pwm)
++{
++	struct ktz8866 *ktz = bl_get_data(bl);
++	unsigned int lo, hi;
++	int ret;
++
++	/* Serialize the two register reads with brightness updates. Never read FLAG. */
++	mutex_lock(&bl->update_lock);
++	ret = regmap_read(ktz->regmap, pwm ? PWM2DIG_LSBS : BL_BRT_LSB, &lo);
++	if (!ret)
++		ret = regmap_read(ktz->regmap, pwm ? PWM2DIG_MSBS : BL_BRT_MSB, &hi);
++	mutex_unlock(&bl->update_lock);
++	if (ret)
++		return ret;
++	return pwm ? lo | ((hi & 7) << 8) : (lo & 7) | (hi << 3);
++}
++
++static ssize_t raw_brightness_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	int value = ktz8866_read_level(to_backlight_device(dev), false);
++
++	return value < 0 ? value : sysfs_emit(buf, "%u\n", value);
+ }
++static DEVICE_ATTR_RO(raw_brightness);
+ 
+-static int ktz8866_update_bits(struct ktz8866 *ktz, unsigned int reg,
+-			       unsigned int mask, unsigned int val)
++static ssize_t pwm_level_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
+ {
+-	return regmap_update_bits(ktz->regmap, reg, mask, val);
++	int value = ktz8866_read_level(to_backlight_device(dev), true);
++
++	return value < 0 ? value : sysfs_emit(buf, "%u\n", value);
+ }
++static DEVICE_ATTR_RO(pwm_level);
++
++static struct attribute *ktz8866_diagnostic_attrs[] = {
++	&dev_attr_default_brightness.attr,
++	&dev_attr_brightness_curve.attr,
++	&dev_attr_raw_brightness.attr,
++	&dev_attr_pwm_level.attr,
++	NULL,
++};
++
++static const struct attribute_group ktz8866_diagnostic_group = {
++	.attrs = ktz8866_diagnostic_attrs,
++};
+ 
+ static int ktz8866_backlight_update_status(struct backlight_device *backlight_dev)
+ {
+ 	struct ktz8866 *ktz = bl_get_data(backlight_dev);
+-	unsigned int brightness = backlight_get_brightness(backlight_dev);
+-
+-	if (!ktz->led_on && brightness > 0) {
+-		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
+-		ktz->led_on = true;
+-	} else if (brightness == 0) {
+-		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, 0);
+-		ktz->led_on = false;
+-	}
+ 
+-	/* Set brightness */
+-	ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
+-	ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
++	int level = ktz8866_map_brightness(ktz, backlight_get_brightness(backlight_dev));
+ 
+-	return 0;
++	return level < 0 ? level : ktz8866_set_brightness(ktz, level);
+ }
+ 
+ static const struct backlight_ops ktz8866_backlight_ops = {
+@@ -93,44 +225,80 @@ static const struct backlight_ops ktz8866_backlight_ops = {
+ 	.update_status = ktz8866_backlight_update_status,
+ };
+ 
+-static void ktz8866_init(struct ktz8866 *ktz)
++static int ktz8866_init(struct ktz8866 *ktz)
+ {
+-	unsigned int val = 0;
+-
+-	if (!of_property_read_u32(ktz->client->dev.of_node, "current-num-sinks", &val))
+-		ktz8866_write(ktz, BL_EN, BIT(val) - 1);
+-	else
+-		/* Enable all 6 current sinks if the number of current sinks isn't specified. */
+-		ktz8866_write(ktz, BL_EN, BIT(6) - 1);
+-
+-	if (!of_property_read_u32(ktz->client->dev.of_node, "kinetic,current-ramp-delay-ms", &val)) {
++	struct device_node *node = ktz->client->dev.of_node;
++	unsigned int sinks = 6, mask, val, ramp;
++	int ret;
++
++	of_property_read_u32(node, "current-num-sinks", &sinks);
++	if (!sinks || sinks > 6)
++		return -EINVAL;
++	ktz->active_sink_mask = BIT(sinks) - 1;
++	mask = ktz->active_sink_mask;
++	of_property_read_u32(node, "kinetic,blanked-current-sink-mask", &mask);
++	if (mask & ~ktz->active_sink_mask)
++		return -EINVAL;
++	ktz->blanked_sink_mask = mask;
++	of_property_read_u32(node, "kinetic,backlight-disable-delay-ms",
++			     &ktz->disable_delay_ms);
++	if (ktz->disable_delay_ms > 100)
++		return -EINVAL;
++
++	ret = ktz8866_write(ktz, BL_EN, ktz->blanked_sink_mask);
++	if (ret)
++		return ret;
++	if (!of_property_read_u32(node, "kinetic,current-ramp-delay-ms", &val)) {
++		if (!val || val > 640)
++			return -EINVAL;
+ 		if (val <= 128)
+-			ktz8866_write(ktz, BL_CFG2, BIT(7) | (ilog2(val) << 3) | PWM_HYST);
++			ramp = BIT(7) | (ilog2(val) << 3) | PWM_HYST;
+ 		else
+-			ktz8866_write(ktz, BL_CFG2, BIT(7) | ((5 + val / 64) << 3) | PWM_HYST);
++			ramp = BIT(7) | ((5 + val / 64) << 3) | PWM_HYST;
++		ret = ktz8866_write(ktz, BL_CFG2, ramp);
++		if (ret)
++			return ret;
+ 	}
+-
+-	if (!of_property_read_u32(ktz->client->dev.of_node, "kinetic,led-enable-ramp-delay-ms", &val)) {
+-		if (val == 0)
+-			ktz8866_write(ktz, BL_DIMMING, 0);
+-		else {
++	if (!of_property_read_u32(node, "kinetic,led-enable-ramp-delay-ms", &val)) {
++		if (val > 16384)
++			return -EINVAL;
++		if (!val) {
++			ret = ktz8866_write(ktz, BL_DIMMING, 0);
++		} else {
+ 			unsigned int ramp_off_time = ilog2(val) + 1;
+ 			unsigned int ramp_on_time = ramp_off_time << 4;
+-			ktz8866_write(ktz, BL_DIMMING, ramp_on_time | ramp_off_time);
++
++			ret = ktz8866_write(ktz, BL_DIMMING,
++					    ramp_on_time | ramp_off_time);
+ 		}
++		if (ret)
++			return ret;
+ 	}
+-
+-	if (of_property_read_bool(ktz->client->dev.of_node, "kinetic,enable-lcd-bias"))
+-		ktz8866_write(ktz, LCD_BIAS_CFG1, LCD_BIAS_EN);
++	if (of_property_read_bool(node, "kinetic,enable-lcd-bias")) {
++		ret = ktz8866_write(ktz, LCD_BIAS_CFG1, LCD_BIAS_EN);
++		if (ret)
++			return ret;
++	}
++	ktz->led_on = false;
++	ktz->enable_state_valid = true;
++	dev_info(&ktz->client->dev,
++		 "LED sinks=%u, on=0x%02x, blank=0x%02x, disable wait=%u ms\n",
++		 sinks, (unsigned int)(BL_EN_BIT | ktz->active_sink_mask),
++		 ktz->blanked_sink_mask, ktz->disable_delay_ms);
++	return 0;
+ }
+ 
+ static int ktz8866_probe(struct i2c_client *client)
+ {
++	const struct i2c_device_id *id = i2c_client_get_device_id(client);
+ 	struct backlight_device *backlight_dev;
+ 	struct backlight_properties props;
+ 	struct ktz8866 *ktz;
+ 	int ret = 0;
+ 
++	if (id->driver_data == 1 && !ktz_b)
++		return -EPROBE_DEFER;
++
+ 	ktz = devm_kzalloc(&client->dev, sizeof(*ktz), GFP_KERNEL);
+ 	if (!ktz)
+ 		return -ENOMEM;
+@@ -147,27 +315,53 @@ static int ktz8866_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return dev_err_probe(&client->dev, ret, "get regulator vddneg failed\n");
+ 
++	if (id->driver_data == 2) {
++		ktz_b = ktz;
++		goto end;
++	}
++
+ 	ktz->enable_gpio = devm_gpiod_get_optional(&client->dev, "enable", GPIOD_OUT_HIGH);
+ 	if (IS_ERR(ktz->enable_gpio))
+ 		return PTR_ERR(ktz->enable_gpio);
+ 
+ 	memset(&props, 0, sizeof(props));
+ 	props.type = BACKLIGHT_RAW;
+-	props.max_brightness = MAX_BRIGHTNESS;
+-	props.brightness = DEFAULT_BRIGHTNESS;
+-	props.scale = BACKLIGHT_SCALE_LINEAR;
++	ktz->oem_curve = oem_brightness_curve && id->driver_data == 0 &&
++		of_property_read_bool(client->dev.of_node, "xiaomi,liuqin-brightness-curve");
++	props.max_brightness = ktz->oem_curve ? 4095 : MAX_BRIGHTNESS;
++	props.brightness = ktz8866_default_brightness(ktz);
++	props.scale = ktz->oem_curve ? BACKLIGHT_SCALE_NON_LINEAR : BACKLIGHT_SCALE_LINEAR;
++
++	/* Publish only after configuration and the initial LED state succeeded. */
++	ret = ktz8866_init(ktz);
++	if (ret)
++		return dev_err_probe(&client->dev, ret, "failed to configure backlight\n");
++	ret = ktz8866_set_brightness(ktz,
++		ktz8866_map_brightness(ktz, props.brightness));
++	if (ret) {
++		ktz8866_set_brightness(ktz, 0);
++		return dev_err_probe(&client->dev, ret, "failed to set initial brightness\n");
++	}
+ 
+ 	backlight_dev = devm_backlight_device_register(&client->dev, "ktz8866-backlight",
+ 					&client->dev, ktz, &ktz8866_backlight_ops, &props);
+-	if (IS_ERR(backlight_dev))
++	if (IS_ERR(backlight_dev)) {
++		ktz8866_set_brightness(ktz, 0);
+ 		return dev_err_probe(&client->dev, PTR_ERR(backlight_dev),
+ 				"failed to register backlight device\n");
+-
+-	ktz8866_init(ktz);
++	}
+ 
+ 	i2c_set_clientdata(client, backlight_dev);
+-	backlight_update_status(backlight_dev);
++	ret = devm_device_add_group(&backlight_dev->dev, &ktz8866_diagnostic_group);
++	if (ret) {
++		backlight_disable(backlight_dev);
++		return ret;
++	}
++	dev_info(&client->dev, "brightness curve=%s max=%u default=%u raw=%u\n",
++		 ktz->oem_curve ? "liuqin-oem" : "linear", props.max_brightness,
++		 props.brightness, ktz8866_map_brightness(ktz, props.brightness));
+ 
++end:
+ 	return 0;
+ }
+ 
+@@ -180,14 +374,16 @@ static void ktz8866_remove(struct i2c_client *client)
+ 
+ static const struct i2c_device_id ktz8866_ids[] = {
+ 	{ .name = "ktz8866" },
++	{ .name = "ktz8866a", .driver_data = 1 },
++	{ .name = "ktz8866b", .driver_data = 2 },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(i2c, ktz8866_ids);
+ 
+ static const struct of_device_id ktz8866_match_table[] = {
+-	{
+-		.compatible = "kinetic,ktz8866",
+-	},
++	{ .compatible = "kinetic,ktz8866", },
++	{ .compatible = "kinetic,ktz8866a", },
++	{ .compatible = "kinetic,ktz8866b", },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, ktz8866_match_table);
+diff --git a/include/drm/drm_mipi_dsi.h b/include/drm/drm_mipi_dsi.h
+index 7ff43967251..9bf163a0e0c 100644
+--- a/include/drm/drm_mipi_dsi.h
++++ b/include/drm/drm_mipi_dsi.h
+@@ -64,11 +64,28 @@ struct mipi_dsi_packet {
+ int mipi_dsi_create_packet(struct mipi_dsi_packet *packet,
+ 			   const struct mipi_dsi_msg *msg);
+ 
++/* Optional panel/host lifecycle coordination, called outside transfers. */
++enum mipi_dsi_panel_stage {
++	MIPI_DSI_PANEL_PREPARED,
++	MIPI_DSI_PANEL_DISABLING,
++	MIPI_DSI_PANEL_UNPREPARING,
++	MIPI_DSI_PANEL_PREPARE_FAILED,
++	/* Query only: positive means send OFF from panel unprepare. */
++	MIPI_DSI_PANEL_DEFER_OFF,
++};
++
+ /**
+  * struct mipi_dsi_host_ops - DSI bus operations
+  * @attach: attach DSI device to DSI host
+  * @detach: detach DSI device from DSI host
+  * @transfer: transmit a DSI packet
++ * @panel_stage: optional sleepable panel lifecycle notification; no transfer
++ *     lock may be held by the caller. Returns zero or a negative error;
++ *     the DEFER_OFF query returns positive to defer OFF until post_disable.
++ * @transfer_batch: optional ordered write group with no interleaved commands.
++ *     All messages use the same channel and transfer flags. Returns the sum
++ *     of payload lengths, or a negative error; a failed group must not be
++ *     replayed because a prefix may already have reached the peripheral.
+  *
+  * DSI packets transmitted by .transfer() are passed in as mipi_dsi_msg
+  * structures. This structure contains information about the type of packet
+@@ -94,6 +111,10 @@ struct mipi_dsi_host_ops {
+ 		      struct mipi_dsi_device *dsi);
+ 	ssize_t (*transfer)(struct mipi_dsi_host *host,
+ 			    const struct mipi_dsi_msg *msg);
++	int (*panel_stage)(struct mipi_dsi_host *host,
++			   enum mipi_dsi_panel_stage stage);
++	ssize_t (*transfer_batch)(struct mipi_dsi_host *host,
++				  const struct mipi_dsi_msg *msgs, size_t count);
+ };
+ 
+ /**
+@@ -141,6 +162,9 @@ struct mipi_dsi_host *of_find_mipi_dsi_host_by_node(struct device_node *node);
+ /* pack all DSC slices for a line into a single packet */
+ #define MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT	BIT(13)
+ 
++/* Panel coordinates commands and rails with an optional host callback. */
++#define MIPI_DSI_MODE_PANEL_STAGES	BIT(14)
++
+ enum mipi_dsi_pixel_format {
+ 	MIPI_DSI_FMT_RGB888,
+ 	MIPI_DSI_FMT_RGB666,
+@@ -183,6 +207,7 @@ struct mipi_dsi_device_info {
+  * be set to the real limits of the hardware, zero is only accepted for
+  * legacy drivers
+  * @dsc: panel/bridge DSC pps payload to be sent
++ * @dsc_slice_per_pkt: number of DSC slices carried in each DSI packet
+  */
+ struct mipi_dsi_device {
+ 	struct mipi_dsi_host *host;
+@@ -197,6 +222,7 @@ struct mipi_dsi_device {
+ 	unsigned long hs_rate;
+ 	unsigned long lp_rate;
+ 	struct drm_dsc_config *dsc;
++	unsigned int dsc_slice_per_pkt;
+ };
+ 
+ /**
+@@ -269,6 +295,15 @@ struct mipi_dsi_device *
+ devm_mipi_dsi_device_register_full(struct device *dev, struct mipi_dsi_host *host,
+ 				   const struct mipi_dsi_device_info *info);
+ struct mipi_dsi_device *of_find_mipi_dsi_device_by_node(struct device_node *np);
++static inline int mipi_dsi_panel_stage(struct mipi_dsi_device *dsi,
++				       enum mipi_dsi_panel_stage stage)
++{
++	if (!(dsi->mode_flags & MIPI_DSI_MODE_PANEL_STAGES) ||
++	    !dsi->host->ops->panel_stage)
++		return 0;
++	return dsi->host->ops->panel_stage(dsi->host, stage);
++}
++
+ int mipi_dsi_attach(struct mipi_dsi_device *dsi);
+ int mipi_dsi_detach(struct mipi_dsi_device *dsi);
+ int devm_mipi_dsi_attach(struct device *dev, struct mipi_dsi_device *dsi);

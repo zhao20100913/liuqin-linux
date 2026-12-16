@@ -76,6 +76,18 @@ jobs:
           bash scripts/apply-liuqin-drivers.sh "$PWD/linux"
           ls linux/drivers/input/touchscreen/nt36523 linux/drivers/pinctrl/qcom/pinctrl-sm8475.c linux/drivers/hid/hid-nanosic.c
 
+      - name: 应用显示栈补丁（kit 的 drm/msm + ktz8866）
+        run: |
+          set -euxo pipefail
+          cd linux
+          if git apply --check --whitespace=nowarn "$GITHUB_WORKSPACE/patches/display.patch"; then
+            git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/display.patch"; echo applied-clean
+          else
+            echo 显示补丁有冲突，改用 patch --fuzz
+            patch -p1 --batch --forward --fuzz=3 < "$GITHUB_WORKSPACE/patches/display.patch" || true
+            find . -name '*.rej' | head
+          fi
+
       - name: 应用 qcom_scm 扩展（qseecom 依赖）
         run: |
           set -euxo pipefail
