@@ -1,0 +1,74 @@
+name: bulk-port-probe
+
+# 全量移植实验：把 kit 的 100 个 liuqin 补丁整体套到主线 v7.4-rc6 上，
+# 用 patch --fuzz 尽量自动落，统计每个补丁的失败 hunk 数，然后试编译看错误量。
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_tag:
+        required: false
+        default: "v7.4-rc6"
+
+permissions:
+  contents: read
+
+env:
+  KIT_REPO: https://github.com/wkai343/liuqin-linux-kit.git
+  LINUX_REPO: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 工具
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq patch git build-essential gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu bc bison flex libssl-dev libelf-dev python3 rsync cpio \
+            xz-utils zstd kmod device-tree-compiler
+          df -h /
+
+      - name: 取主线 + kit
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch "${{ inputs.kernel_tag }}" "$LINUX_REPO" linux
+          git clone --depth 1 "$KIT_REPO" kit-src
+
+      - name: 批量套 kit 补丁（--fuzz=3）
+        run: |
+          set -euo pipefail
+          cd linux
+          python3 - <<'PY' > /tmp/plist.txt
+          import json
+          for p in json.load(open('../kit-src/build/kernel/source.json'))['target_patches']:
+              print(p)
+          PY
+          : > /tmp/report2.txt
+          while read -r p; do
+            [ -n "$p" ] || continue
+            name=$(basename "$p")
+            out=$(patch -p1 --batch --forward --fuzz=3 < "../kit-src/$p" 2>&1 || true)
+            failed=$(echo "$out" | grep -c 'FAILED' || true)
+            if [ "$failed" -eq 0 ]; then echo "OK $name"; else echo "FAILED_HUNKS=$failed $name"; fi
+          done < /tmp/plist.txt > /tmp/report2.txt
+          cat /tmp/report2.txt
+          echo "=== 失败的 hunk 总数 ==="; grep -o 'FAILED_HUNKS=[0-9]*' /tmp/report2.txt | grep -o '[0-9]*' | awk '{s+=$1} END {print s+0}'
+          echo "=== .rej 文件 ==="; find . -name '*.rej' | wc -l
+
+      - name: 试编译（收集错误）
+        run: |
+          set -euo pipefail
+          cd linux
+          cp "$GITHUB_WORKSPACE/config/linux-7.3-preserve.config" .config
+          for f in native-display.config debian.config custom-zram.config; do
+            cat "$GITHUB_WORKSPACE/config/$f" >> .config
+          done
+          scripts/config --file .config -d LOCALVERSION_AUTO
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig >/dev/null 2>&1 || true
+          make -k ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image dtbs modules > /tmp/build.log 2>&1 || true
+          echo "=== error 行数 ==="; grep -c 'error:' /tmp/build.log || true
+          echo "=== 前 40 个 error ==="; grep 'error:' /tmp/build.log | head -40
