@@ -120,6 +120,25 @@ jobs:
           for d in det[:40]: print(d)
           PY
 
+      - name: 用已验证的补丁覆盖显示栈/qcom_scm 文件
+        run: |
+          set -euxo pipefail
+          cd linux74
+          # 这些文件在增量路线里已验证能干净套到 7.4：先恢复原版再套补丁，
+          # 避免 merge 出来的 7.3.6 版本把 7.4 的 drm API 弄坏。
+          git checkout -- \
+            drivers/gpu/drm/msm/dsi/dsi_manager.c \
+            drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c \
+            drivers/gpu/drm/msm/dsi/dsi_host.c \
+            drivers/gpu/drm/drm_panel.c \
+            include/drm/drm_mipi_dsi.h \
+            include/drm/drm_panel.h \
+            drivers/gpu/drm/msm/dsi/dsi.h || true
+          git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/display.patch" || \
+            echo "display.patch 未完全应用"
+          git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/qcom-scm-qseecom.patch" || \
+            echo "qcom-scm patch 未完全应用"
+
       - name: 试编译（收集错误）
         run: |
           set -euo pipefail
