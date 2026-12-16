@@ -1,0 +1,110 @@
+name: merge-port
+
+# 三方合并实验：以 v7.3.6 为基线，把 kit 的 100 补丁树（theirs）与主线 v7.4-rc6（ours）
+# 按文件做 git merge-file；新文件直接拷；结果里冲突文件单独列出，再试编译。
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_tag:
+        required: false
+        default: "v7.4-rc6"
+
+permissions:
+  contents: read
+
+env:
+  KIT_REPO: https://github.com/wkai343/liuqin-linux-kit.git
+
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 工具
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev python3 rsync cpio xz-utils zstd kmod device-tree-compiler patch
+          df -h /
+
+      - name: 取三棵树
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch "${{ inputs.kernel_tag }}" \
+            https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git linux74
+          git clone --depth 1 --branch v7.3.6 \
+            https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git linux736
+          git clone --depth 1 "$KIT_REPO" kit-src
+
+      - name: 套 kit 补丁到 7.3.6
+        run: |
+          set -euo pipefail
+          cd linux736
+          python3 - <<'PY' > /tmp/plist.txt
+          import json
+          for p in json.load(open('../kit-src/build/kernel/source.json'))['target_patches']:
+              print(p)
+          PY
+          while read -r p; do
+            [ -n "$p" ] || continue
+            patch -p1 --batch --forward < "../kit-src/$p" >/dev/null 2>&1 || echo "patch-fail $(basename $p)"
+          done < /tmp/plist.txt
+
+      - name: 三方合并到 7.4-rc6
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess, pathlib, shutil
+          K=pathlib.Path("linux736"); T=pathlib.Path("linux74")
+          # 找出 kit 树相对 7.3.6 的所有改动（upstream 的 diff）
+          out=subprocess.run(["git","-C",str(K),"status","--porcelain"],capture_output=True,text=True).stdout
+          changed=[]
+          for line in out.splitlines():
+              if not line.strip(): continue
+              status=line[:2].strip(); p=line[3:].strip()
+              if " -> " in p: p=p.split(" -> ")[-1]
+              changed.append((status,p))
+          print("changed files:", len(changed))
+          conflicts=[]; merged=0; copied=0; missing=[]
+          for status,p in changed:
+              if p.startswith("build/") or p.startswith("Documentation/"): continue
+              kf=K/p; tf=T/p
+              if not kf.exists():
+                  missing.append(p); continue
+              if status.startswith("??") or status=="A":
+                  tf.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(kf, tf); copied+=1; continue
+              # modified
+              if not tf.exists():
+                  # 主线没有这个文件（被删了）：跳过
+                  missing.append(p); continue
+              base=subprocess.run(["git","-C",str(K),"show",f"HEAD:{p}"],capture_output=True).stdout
+              if not base: missing.append(p); continue
+              tmpb=pathlib.Path("/tmp/base"); tmpb.write_bytes(base)
+              r=subprocess.run(["git","merge-file","-p",str(tf),str(tmpb),str(kf)],
+                               capture_output=True)
+              res=r.stdout
+              tf.write_bytes(res)
+              if r.returncode!=0: conflicts.append((p, r.returncode))
+              else: merged+=1
+          print("merged:",merged,"copied:",copied,"conflicts:",len(conflicts),"skipped:",len(missing))
+          for p,n in conflicts[:60]: print("CONFLICT", n, p)
+          open("/tmp/conflicts.txt","w").write("\n".join(p for p,_ in conflicts))
+          PY
+
+      - name: 试编译（收集错误）
+        run: |
+          set -euo pipefail
+          cd linux74
+          cp "$GITHUB_WORKSPACE/config/linux-7.3-preserve.config" .config
+          for f in native-display.config debian.config custom-zram.config; do
+            cat "$GITHUB_WORKSPACE/config/$f" >> .config
+          done
+          scripts/config --file .config -d LOCALVERSION_AUTO
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig >/dev/null 2>&1 || true
+          make -k ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image dtbs modules > /tmp/build.log 2>&1 || true
+          echo "=== error 行数 ==="; grep -c 'error:' /tmp/build.log || true
+          echo "=== 前 50 个 error ==="; grep 'error:' /tmp/build.log | head -50
