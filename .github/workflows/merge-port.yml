@@ -60,7 +60,7 @@ jobs:
           import os, subprocess, pathlib, shutil
           K=pathlib.Path("linux736"); T=pathlib.Path("linux74")
           # 找出 kit 树相对 7.3.6 的所有改动（upstream 的 diff）
-          out=subprocess.run(["git","-C",str(K),"status","--porcelain"],capture_output=True,text=True).stdout
+          out=subprocess.run(["git","-C",str(K),"status","--porcelain","-uall"],capture_output=True,text=True).stdout
           changed=[]
           for line in out.splitlines():
               if not line.strip(): continue
@@ -75,6 +75,7 @@ jobs:
               if not kf.exists():
                   missing.append(p); continue
               if status.startswith("??") or status=="A":
+                  if kf.is_dir(): continue
                   tf.parent.mkdir(parents=True, exist_ok=True)
                   shutil.copy2(kf, tf); copied+=1; continue
               # modified

@@ -1068,3 +1068,37 @@ index b87323443f4..7c8faa83090 100644
  void drm_panel_disable(struct drm_panel *panel);
  
  int drm_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector);
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.h b/drivers/gpu/drm/msm/dsi/dsi.h
+index 93c028a122f..e9c11935ca2 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi.h
++++ b/drivers/gpu/drm/msm/dsi/dsi.h
+@@ -51,11 +51,15 @@ struct msm_dsi {
+ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
+ 				   struct drm_encoder *encoder);
+ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg);
++int msm_dsi_manager_cmd_xfer_batch(int id, const struct mipi_dsi_msg *msgs,
++				   size_t count);
+ bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len);
+ int msm_dsi_manager_register(struct msm_dsi *msm_dsi);
+ void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi);
+ void msm_dsi_manager_tpg_enable(void);
+ 
++int msm_dsi_manager_panel_stage(int id, enum mipi_dsi_panel_stage stage);
++
+ /* dsi host */
+ struct msm_dsi_host;
+ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
+@@ -64,10 +68,13 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
+ 					const struct mipi_dsi_msg *msg);
+ int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
+ 					const struct mipi_dsi_msg *msg);
++int msm_dsi_host_cmd_tx_batch(struct mipi_dsi_host *host,
++			      const struct mipi_dsi_msg *msgs, size_t count);
+ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
+ 					const struct mipi_dsi_msg *msg);
+ void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host,
+ 					u32 dma_base, u32 len);
++int msm_dsi_host_stop_video(struct mipi_dsi_host *host);
+ int msm_dsi_host_enable(struct mipi_dsi_host *host);
+ int msm_dsi_host_disable(struct mipi_dsi_host *host);
+ void msm_dsi_host_enable_irq(struct mipi_dsi_host *host);
