@@ -85,12 +85,13 @@ jobs:
               base=subprocess.run(["git","-C",str(K),"show",f"HEAD:{p}"],capture_output=True).stdout
               if not base: missing.append(p); continue
               tmpb=pathlib.Path("/tmp/base"); tmpb.write_bytes(base)
+              ours_bytes=tf.read_bytes()
               r=subprocess.run(["git","merge-file","-p",str(tf),str(tmpb),str(kf)],
                                capture_output=True)
               res=r.stdout
               if r.returncode!=0:
-                  # 有冲突：先取 kit 侧（设备支持优先），记下来
-                  shutil.copy2(kf, tf)
+                  # 有冲突：保留主线侧（7.4 的新 API 不能被 7.3.6 的老代码换掉）
+                  tf.write_bytes(ours_bytes)
                   conflicts.append((p, r.returncode))
               else:
                   tf.write_bytes(res); merged+=1
