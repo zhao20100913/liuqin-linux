@@ -88,9 +88,12 @@ jobs:
               r=subprocess.run(["git","merge-file","-p",str(tf),str(tmpb),str(kf)],
                                capture_output=True)
               res=r.stdout
-              tf.write_bytes(res)
-              if r.returncode!=0: conflicts.append((p, r.returncode))
-              else: merged+=1
+              if r.returncode!=0:
+                  # 有冲突：先取 kit 侧（设备支持优先），记下来
+                  shutil.copy2(kf, tf)
+                  conflicts.append((p, r.returncode))
+              else:
+                  tf.write_bytes(res); merged+=1
           print("merged:",merged,"copied:",copied,"conflicts:",len(conflicts),"skipped:",len(missing))
           for p,n in conflicts[:60]: print("CONFLICT", n, p)
           open("/tmp/conflicts.txt","w").write("\n".join(p for p,_ in conflicts))
