@@ -25,7 +25,9 @@ mainline.
   `pinctrl-sm8475`、`nt36523` 触控、`hid-nanosic`（键盘/笔）、
   `SENSORS_FPC1020_SPI`（指纹 SPI 传输）、`PHY_QCOM_I2C_EUSB2_REPEATER`。
   Release [`v0.2-mainline-v7.4-rc6`](https://github.com/zhao20100913/liuqin-linux/releases/tag/v0.2-mainline-v7.4-rc6)。
-- ⏸ 暂缓：`qseecom`（依赖 kit 对 `qcom_scm` 的扩展，需要先移植那段核心改动）。
+- ✅ `qseecom`（`drivers/tee/qseecom`，TEE 客户端）：连同 kit 对 `qcom_scm` / `mdt_loader`
+  的扩展（`patches/qcom-scm-qseecom.patch`）+ 主线 `tee.h` 里缺的 `TEE_IMPL_ID_QSEECOM=5`
+  一起移植，v0.2 里已编译进内核。
 - 修过的坑：主线没有 `iris`/`camcc` 等节点 → 构建时从 7.3.6 取 `sm8450.dtsi`
   并套上 kit 的节点补丁（`dts/sm8450.dtsi.patch`）。
 - ⚠️ 只证明能编译；**没有在真机启动过**。liuqin DTS 用到的不少驱动
