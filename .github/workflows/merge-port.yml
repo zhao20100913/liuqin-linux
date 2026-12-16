@@ -90,8 +90,12 @@ jobs:
                                capture_output=True)
               res=r.stdout
               if r.returncode!=0:
-                  # 有冲突：保留主线侧（7.4 的新 API 不能被 7.3.6 的老代码换掉）
-                  tf.write_bytes(ours_bytes)
+                  # 逐文件策略：drm_panel.h 取 kit 侧（它给 kit 面板驱动加了字段，
+                  # 是纯增量）；其余保留主线侧，7.4 的新 API 不能被老代码换掉。
+                  if p == "include/drm/drm_panel.h":
+                      shutil.copy2(kf, tf)
+                  else:
+                      tf.write_bytes(ours_bytes)
                   conflicts.append((p, r.returncode))
               else:
                   tf.write_bytes(res); merged+=1
