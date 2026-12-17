@@ -182,10 +182,13 @@ jobs:
           rc=$?
           set -e
           echo "make exit: $rc"
+          gzip -c /tmp/build.log > "$GITHUB_WORKSPACE/build.log.gz"
           if [ "$rc" -ne 0 ]; then
             echo "=== error 行数 ==="; grep -c 'error:' /tmp/build.log || true
-            echo "=== 前 100 个 error ==="; grep 'error:' /tmp/build.log | head -100 || true
-            echo "=== build.log 尾部 ==="; tail -60 /tmp/build.log || true
+            echo "=== 链接/modpost 错误 ==="
+            grep -nE "undefined reference|multiple definition|ERROR: modpost|Error [0-9]|No rule to make target" /tmp/build.log | head -200 || true
+            echo "=== 前 100 个 error ==="; grep -n 'error:' /tmp/build.log | head -100 || true
+            echo "=== build.log 尾部 ==="; tail -120 /tmp/build.log || true
             exit "$rc"
           fi
           tail -20 /tmp/build.log
@@ -236,3 +239,4 @@ jobs:
             out/sm8475-xiaomi-liuqin.dtb
             out/modules.tar.zst
             out/kernel.release
+            build.log.gz
