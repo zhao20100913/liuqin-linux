@@ -40,8 +40,9 @@
 ## 3. liuqin-linux 现状（重点）
 
 ### 3.1 正式全量路线：`build-full.yml`
-Release **`v0.3-mainline-v7.4-rc6`**：`Image`、`sm8475-xiaomi-liuqin.dtb`、
-`modules.tar.zst`（ChromaOS 布局）、`kernel.release`、`SHA256SUMS.txt`。
+Release **`v0.3-mainline-v7.4-rc6`**（2026-12-18 已核对发布资产）：`Image`（63,937,024 B）、
+`sm8475-xiaomi-liuqin.dtb`（134,067 B）、`modules.tar.zst`（6,285,038 B）、`kernel.release`
+（`7.4.0-rc6-liuqin-fedora-v73-dirty`）、`SHA256SUMS.txt`、`README.md`。
 
 工作流：`.github/workflows/build-full.yml`（手动 dispatch；`release_tag` 留空只编不发）：
 
