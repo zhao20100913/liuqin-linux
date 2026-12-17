@@ -550,6 +550,266 @@
   * pwrseq_to_device() - Get the pwrseq device pointer from a descriptor.
   * @desc: Descriptor referencing the power sequencer.
   *
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -14,12 +14,16 @@
+ #include <linux/interrupt.h>
+ #include <linux/iommu.h>
+ #include <linux/kernel.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_platform.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
++#include <linux/platform_data/liuqin-audio.h>
++#include <linux/spinlock.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/firmware/qcom/qcom_pas.h>
+@@ -38,10 +42,159 @@
+ #include "qcom_q6v5.h"
+ #include "remoteproc_internal.h"
+ 
++/*
++ * SoundWire is built in, while PRM is modular. PAS owns both the retained
++ * clock device and this state, so consumers never depend on an absent module.
++ * Before the first PRM probe, missing clock providers defer the consumers.
++ */
++static DEFINE_SPINLOCK(liuqin_audio_state_lock);
++static bool liuqin_audio_online = true;
++static unsigned int liuqin_audio_epoch;
++static void liuqin_audio_cache_devices(void);
++
++bool liuqin_audio_transport_ready(void)
++{
++	return !liuqin_board_quirks() || smp_load_acquire(&liuqin_audio_online);
++}
++EXPORT_SYMBOL_GPL(liuqin_audio_transport_ready);
++
++unsigned int liuqin_audio_generation(void)
++{
++	return liuqin_board_quirks() ? READ_ONCE(liuqin_audio_epoch) : 0;
++}
++EXPORT_SYMBOL_GPL(liuqin_audio_generation);
++
++void liuqin_audio_set_ready(bool ready)
++{
++	unsigned long flags;
++
++	if (!liuqin_board_quirks())
++		return;
++	spin_lock_irqsave(&liuqin_audio_state_lock, flags);
++	if (ready && !liuqin_audio_online)
++		WRITE_ONCE(liuqin_audio_epoch, liuqin_audio_epoch + 1);
++	smp_store_release(&liuqin_audio_online, ready);
++	spin_unlock_irqrestore(&liuqin_audio_state_lock, flags);
++	if (!ready)
++		liuqin_audio_cache_devices();
++}
++EXPORT_SYMBOL_GPL(liuqin_audio_set_ready);
++
++struct liuqin_audio_pm_device {
++	struct list_head node;
++	struct device *dev;
++	enum liuqin_audio_pm_order order;
++	bool quiesced;
++};
++
++static DEFINE_MUTEX(liuqin_audio_pm_lock);
++static LIST_HEAD(liuqin_audio_pm_devices);
++
++static void liuqin_audio_cache_devices(void)
++{
++	struct liuqin_audio_pm_device *entry;
++	struct regmap *map;
++
++	guard(mutex)(&liuqin_audio_pm_lock);
++	/* A crash may already have removed clocks before card teardown runs. */
++	list_for_each_entry(entry, &liuqin_audio_pm_devices, node) {
++		map = dev_get_regmap(entry->dev, NULL);
++		if (map) {
++			regcache_cache_only(map, true);
++			regcache_mark_dirty(map);
++		}
++	}
++}
++
++static void liuqin_audio_pm_unregister(void *data)
++{
++	struct liuqin_audio_pm_device *entry = data;
++
++	guard(mutex)(&liuqin_audio_pm_lock);
++	list_del(&entry->node);
++	/* Balance the PM disable before the driver's remaining devres cleanup. */
++	if (entry->quiesced)
++		pm_runtime_force_resume(entry->dev);
++}
++
++int devm_liuqin_audio_pm_register(struct device *dev, enum liuqin_audio_pm_order order)
++{
++	struct liuqin_audio_pm_device *entry, *pos;
++	struct list_head *before = &liuqin_audio_pm_devices;
++
++	if (!liuqin_board_quirks())
++		return 0;
++	entry = devm_kzalloc(dev, sizeof(*entry), GFP_KERNEL);
++	if (!entry)
++		return -ENOMEM;
++	entry->dev = dev;
++	entry->order = order;
++	mutex_lock(&liuqin_audio_pm_lock);
++	list_for_each_entry(pos, &liuqin_audio_pm_devices, node) {
++		if (pos->order > order) {
++			before = &pos->node;
++			break;
++		}
++	}
++	list_add_tail(&entry->node, before);
++	mutex_unlock(&liuqin_audio_pm_lock);
++	return devm_add_action_or_reset(dev, liuqin_audio_pm_unregister, entry);
++}
++EXPORT_SYMBOL_GPL(devm_liuqin_audio_pm_register);
++
++void liuqin_audio_suspend_devices(void)
++{
++	struct liuqin_audio_pm_device *entry;
++	int ret;
++
++	if (!liuqin_board_quirks())
++		return;
++	guard(mutex)(&liuqin_audio_pm_lock);
++	/* Called after the old card is gone and firmware commands are disabled. */
++	list_for_each_entry_reverse(entry, &liuqin_audio_pm_devices, node) {
++		if (entry->quiesced || !pm_runtime_enabled(entry->dev))
++			continue;
++		ret = pm_runtime_force_suspend(entry->dev);
++		if (ret)
++			dev_err(entry->dev, "audio restart suspend failed: %d\n", ret);
++		else
++			entry->quiesced = true;
++	}
++}
++EXPORT_SYMBOL_GPL(liuqin_audio_suspend_devices);
++
++int liuqin_audio_resume_devices(void)
++{
++	struct liuqin_audio_pm_device *entry;
++	int ret, error = 0;
++
++	if (!liuqin_board_quirks())
++		return 0;
++	guard(mutex)(&liuqin_audio_pm_lock);
++	/* PRM is ready; drop every matching PM disable even if one resume fails. */
++	list_for_each_entry(entry, &liuqin_audio_pm_devices, node) {
++		if (!entry->quiesced)
++			continue;
++		ret = pm_runtime_force_resume(entry->dev);
++		entry->quiesced = false;
++		if (ret) {
++			dev_err(entry->dev, "audio restart resume failed: %d\n", ret);
++			if (!error)
++				error = ret;
++		}
++	}
++	return error;
++}
++EXPORT_SYMBOL_GPL(liuqin_audio_resume_devices);
++
+ #define QCOM_PAS_DECRYPT_SHUTDOWN_DELAY_MS	100
+ 
+ #define MAX_ASSIGN_COUNT 3
+ 
++static bool slpi_auto_boot = true;
++module_param(slpi_auto_boot, bool, 0444);
++MODULE_PARM_DESC(slpi_auto_boot, "Boot SLPI automatically before userspace is ready");
++
+ /**
+  * struct tmd_name - TMD device name to cooling-device index mapping
+  * @name: TMD device name
+@@ -141,6 +294,7 @@
+ 	struct qcom_rproc_ssr ssr_subdev;
+ 	struct qcom_sysmon *sysmon;
+ 	struct platform_device *bam_dmux;
++	struct platform_device *prm_clocks;
+ 
+ 	struct qcom_pas_context *pas_ctx;
+ 	struct qcom_pas_context *dtb_pas_ctx;
+@@ -903,6 +1057,28 @@
+ 	return 0;
+ }
+ 
++static int liuqin_create_prm_clocks(struct qcom_pas *pas)
++{
++	struct device_node *edge __free(device_node) = NULL;
++	struct device_node *gpr __free(device_node) = NULL;
++	struct device_node *prm __free(device_node) = NULL;
++	struct device_node *clocks __free(device_node) = NULL;
++
++	if (!liuqin_board_quirks() || !pas->info_name || strcmp(pas->info_name, "adsp"))
++		return 0;
++
++	edge = of_get_child_by_name(pas->dev->of_node, "glink-edge");
++	gpr = of_get_compatible_child(edge, "qcom,gpr");
++	prm = of_get_compatible_child(gpr, "qcom,q6prm");
++	clocks = of_get_compatible_child(prm, "qcom,q6prm-lpass-clocks");
++	if (!clocks)
++		return -ENODEV;
++
++	/* GPR devices disappear on SSR; the remoteproc device does not. */
++	pas->prm_clocks = of_platform_device_create(clocks, NULL, pas->dev);
++	return pas->prm_clocks ? 0 : -ENOMEM;
++}
++
+ static int qcom_pas_probe(struct platform_device *pdev)
+ {
+ 	const struct qcom_pas_data *desc;
+@@ -946,6 +1122,8 @@
+ 
+ 	rproc->has_iommu = of_property_present(pdev->dev.of_node, "iommus");
+ 	rproc->auto_boot = desc->auto_boot;
++	if (desc->sysmon_name && !strcmp(desc->sysmon_name, "slpi"))
++		rproc->auto_boot = rproc->auto_boot && slpi_auto_boot;
+ 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
+ 
+ 	pas = rproc->priv;
+@@ -1030,16 +1208,24 @@
+ 	if (ret)
+ 		goto remove_ssr_sysmon;
+ 
+-	ret = rproc_add(rproc);
++	ret = liuqin_create_prm_clocks(pas);
+ 	if (ret)
+ 		goto remove_setup_tmd;
+ 
++	ret = rproc_add(rproc);
++	if (ret)
++		goto remove_prm_clocks;
++
+ 	node = of_get_compatible_child(pdev->dev.of_node, "qcom,bam-dmux");
+ 	pas->bam_dmux = of_platform_device_create(node, NULL, &pdev->dev);
+ 	of_node_put(node);
+ 
+ 	return 0;
+ 
++remove_prm_clocks:
++	if (pas->prm_clocks)
++		of_platform_device_destroy(&pas->prm_clocks->dev, NULL);
++
+ remove_setup_tmd:
+ 	if (pas->tmd_inst)
+ 		qmi_tmd_exit(pas->tmd_inst);
+@@ -1073,6 +1259,8 @@
+ 
+ 	if (pas->tmd_inst)
+ 		qmi_tmd_exit(pas->tmd_inst);
++	if (pas->prm_clocks)
++		of_platform_device_destroy(&pas->prm_clocks->dev, NULL);
+ 
+ 	qcom_q6v5_deinit(&pas->q6v5);
+ 	qcom_pas_unassign_memory_region(pas);
 --- a/include/drm/drm_mipi_dsi.h
 +++ b/include/drm/drm_mipi_dsi.h
 @@ -86,6 +86,8 @@
@@ -709,3 +969,196 @@
  	pwrseq_is_controllable_func is_controllable;
  };
  
+--- a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
++++ b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+@@ -5,6 +5,7 @@
+ #include <linux/init.h>
+ #include <linux/clk-provider.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/device.h>
+ #include <linux/platform_device.h>
+ #include <linux/of.h>
+@@ -22,6 +23,8 @@
+ 	int attributes;
+ 	int rate;
+ 	uint32_t handle;
++	bool requested;
++	bool vote;
+ 	struct clk_hw hw;
+ };
+ 
+@@ -31,15 +34,25 @@
+ 	struct device *dev;
+ 	struct q6dsp_clk *clks[Q6DSP_MAX_CLK_ID];
+ 	const struct q6dsp_clk_desc *desc;
++	struct mutex lock;
++	bool offline;
++	bool registered;
+ };
+ 
+ static int clk_q6dsp_prepare(struct clk_hw *hw)
+ {
+ 	struct q6dsp_clk *clk = to_q6dsp_clk(hw);
+ 	struct q6dsp_cc *cc = dev_get_drvdata(clk->dev);
++	int ret;
+ 
+-	return cc->desc->lpass_set_clk(clk->dev, clk->q6dsp_clk_id, clk->attributes,
+-				     Q6DSP_LPASS_CLK_ROOT_DEFAULT, clk->rate);
++	guard(mutex)(&cc->lock);
++	if (cc->offline)
++		return -EBUSY;
++	ret = cc->desc->lpass_set_clk(clk->dev, clk->q6dsp_clk_id, clk->attributes,
++				    Q6DSP_LPASS_CLK_ROOT_DEFAULT, clk->rate);
++	if (!ret)
++		clk->requested = true;
++	return ret;
+ }
+ 
+ static void clk_q6dsp_unprepare(struct clk_hw *hw)
+@@ -47,15 +60,20 @@
+ 	struct q6dsp_clk *clk = to_q6dsp_clk(hw);
+ 	struct q6dsp_cc *cc = dev_get_drvdata(clk->dev);
+ 
+-	cc->desc->lpass_set_clk(clk->dev, clk->q6dsp_clk_id, clk->attributes,
+-			      Q6DSP_LPASS_CLK_ROOT_DEFAULT, 0);
++	guard(mutex)(&cc->lock);
++	if (!cc->offline)
++		cc->desc->lpass_set_clk(clk->dev, clk->q6dsp_clk_id, clk->attributes,
++				      Q6DSP_LPASS_CLK_ROOT_DEFAULT, 0);
++	clk->requested = false;
+ }
+ 
+ static int clk_q6dsp_set_rate(struct clk_hw *hw, unsigned long rate,
+ 			      unsigned long parent_rate)
+ {
+ 	struct q6dsp_clk *clk = to_q6dsp_clk(hw);
++	struct q6dsp_cc *cc = dev_get_drvdata(clk->dev);
+ 
++	guard(mutex)(&cc->lock);
+ 	clk->rate = rate;
+ 
+ 	return 0;
+@@ -87,9 +105,16 @@
+ {
+ 	struct q6dsp_clk *clk = to_q6dsp_clk(hw);
+ 	struct q6dsp_cc *cc = dev_get_drvdata(clk->dev);
++	int ret;
+ 
+-	return cc->desc->lpass_vote_clk(clk->dev, clk->q6dsp_clk_id,
+-				  clk_hw_get_name(&clk->hw), &clk->handle);
++	guard(mutex)(&cc->lock);
++	if (cc->offline)
++		return -EBUSY;
++	ret = cc->desc->lpass_vote_clk(clk->dev, clk->q6dsp_clk_id,
++				     clk_hw_get_name(&clk->hw), &clk->handle);
++	if (!ret)
++		clk->requested = true;
++	return ret;
+ }
+ 
+ static void clk_unvote_q6dsp_block(struct clk_hw *hw)
+@@ -97,7 +122,10 @@
+ 	struct q6dsp_clk *clk = to_q6dsp_clk(hw);
+ 	struct q6dsp_cc *cc = dev_get_drvdata(clk->dev);
+ 
+-	cc->desc->lpass_unvote_clk(clk->dev, clk->q6dsp_clk_id, clk->handle);
++	guard(mutex)(&cc->lock);
++	if (!cc->offline)
++		cc->desc->lpass_unvote_clk(clk->dev, clk->q6dsp_clk_id, clk->handle);
++	clk->requested = false;
+ }
+ 
+ static const struct clk_ops clk_vote_q6dsp_ops = {
+@@ -144,12 +172,10 @@
+ 
+ 	cc->desc = desc;
+ 	cc->dev = dev;
++	mutex_init(&cc->lock);
+ 	q6dsp_clks = desc->clks;
+ 
+-	/*
+-	 * The clk ops look up cc through the driver data, so set it before
+-	 * any of the clocks can be prepared.
+-	 */
++	/* Registration can prepare clocks while reparenting orphan consumers. */
+ 	dev_set_drvdata(dev, cc);
+ 
+ 	for (i = 0; i < desc->num_clks; i++) {
+@@ -166,6 +192,7 @@
+ 		clk->dev = dev;
+ 		clk->q6dsp_clk_id = q6dsp_clks[i].q6dsp_clk_id;
+ 		clk->rate = q6dsp_clks[i].rate;
++		clk->vote = !clk->rate;
+ 		clk->hw.init = &init;
+ 
+ 		if (clk->rate)
+@@ -180,6 +207,67 @@
+ 			return ret;
+ 	}
+ 
+-	return devm_of_clk_add_hw_provider(dev, q6dsp_of_clk_hw_get, cc);
++	ret = devm_of_clk_add_hw_provider(dev, q6dsp_of_clk_hw_get, cc);
++	if (ret)
++		return ret;
++
++	cc->registered = true;
++	return 0;
+ }
+ EXPORT_SYMBOL_GPL(q6dsp_clock_dev_probe);
++
++/* Keep consumer handles and rates while the firmware transport is replaced. */
++int q6dsp_clock_recover(struct device *dev, bool online)
++{
++	struct q6dsp_cc *cc = dev_get_drvdata(dev);
++	struct q6dsp_clk *clk;
++	bool replayed[Q6DSP_MAX_CLK_ID] = {};
++	int pass, i, ret;
++
++	if (!cc || !READ_ONCE(cc->registered))
++		return -EPROBE_DEFER;
++
++	guard(mutex)(&cc->lock);
++	cc->offline = true;
++	if (!online)
++		return 0;
++
++	/* Resource votes must precede the clocks that use those resources. */
++	for (pass = 0; pass < 2; pass++) {
++		for (i = 0; i < ARRAY_SIZE(cc->clks); i++) {
++			clk = cc->clks[i];
++			if (!clk || !clk->requested || clk->vote != (pass == 0))
++				continue;
++			if (clk->vote)
++				ret = cc->desc->lpass_vote_clk(dev, clk->q6dsp_clk_id,
++						clk_hw_get_name(&clk->hw), &clk->handle);
++			else
++				ret = cc->desc->lpass_set_clk(dev, clk->q6dsp_clk_id,
++						clk->attributes,
++						Q6DSP_LPASS_CLK_ROOT_DEFAULT, clk->rate);
++			if (ret)
++				goto rollback;
++			replayed[i] = true;
++		}
++	}
++	cc->offline = false;
++	return 0;
++
++rollback:
++	for (pass = 1; pass >= 0; pass--) {
++		for (i = ARRAY_SIZE(cc->clks) - 1; i >= 0; i--) {
++			clk = cc->clks[i];
++			if (!replayed[i] || clk->vote != (pass == 0))
++				continue;
++			if (clk->vote)
++				cc->desc->lpass_unvote_clk(dev, clk->q6dsp_clk_id,
++							 clk->handle);
++			else
++				cc->desc->lpass_set_clk(dev, clk->q6dsp_clk_id,
++						clk->attributes,
++						Q6DSP_LPASS_CLK_ROOT_DEFAULT, 0);
++		}
++	}
++	return ret;
++}
++EXPORT_SYMBOL_GPL(q6dsp_clock_recover);

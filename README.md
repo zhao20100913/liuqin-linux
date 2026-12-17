@@ -16,7 +16,9 @@ mainline.
 | `dts/sm8475-xiaomi-liuqin.dts` | liuqin board DTS (from kit's 0001 patch) |
 | `dts/sm8475.dtsi` | SM8475 SoC DTSI (not in mainline) |
 | `config/*.config` | kernel config fragments taken from kit (7.3.6) |
-| `.github/workflows/build.yml` | build a mainline tag with the DTS/config above |
+| `patches/port-7.4-api.patch` | 全量移植时手工补齐 7.4 API 漂移 |
+| `.github/workflows/build-full.yml` | **全量移植正式构建**：三方合并 kit 100 补丁 + 编译 + Release |
+| `.github/workflows/build.yml` | 旧增量路线（只覆盖部分驱动，保留作备用） |
 
 ## Status
 
@@ -28,52 +30,55 @@ mainline.
 - ✅ `qseecom`（`drivers/tee/qseecom`，TEE 客户端）：连同 kit 对 `qcom_scm` / `mdt_loader`
   的扩展（`patches/qcom-scm-qseecom.patch`）+ 主线 `tee.h` 里缺的 `TEE_IMPL_ID_QSEECOM=5`
   一起移植，v0.2 里已编译进内核。
+- ✅ **2026-12-17**: v0.3 —— **全量移植**：把 kit 打完 100 个补丁的 7.3.6 树与主线
+  **v7.4-rc6** 逐文件三方合并，并手工补齐 7.4 API 漂移；`Image`、
+  `sm8475-xiaomi-liuqin.dtb`、`modules.tar.zst` 全部编译通过。
+  Release [`v0.3-mainline-v7.4-rc6`](https://github.com/zhao20100913/liuqin-linux/releases/tag/v0.3-mainline-v7.4-rc6)。
 - 修过的坑：主线没有 `iris`/`camcc` 等节点 → 构建时从 7.3.6 取 `sm8450.dtsi`
   并套上 kit 的节点补丁（`dts/sm8450.dtsi.patch`）。
-- ⚠️ 只证明能编译；**没有在真机启动过**。liuqin DTS 用到的不少驱动
-  （ktz8866 背光、nanosic、q6apm 麦克风等）还只在 kit 的 7.3.6 里有，
-  主线真正启动还需要把它们补进来。
+- ⚠️ 只证明能编译；**没有在真机启动过**。
 
 下一步（按优先级）：
 
-1. 真机试启动 v0.1（配合 `package-chroma.sh` 或 boot.img 打包）看卡在哪；
-2. 把 kit 里仍在主线缺失的驱动逐个搬过来：
-   ktz8866 背光 → drm/msm 显示 → audio (q6apm/wcd938x) → ath11k → 触控/笔；
-3. 每搬一个就在 workflow 里编译 + verify。
+1. 真机试启动 v0.3（配合 `package-chroma.sh` 或 boot.img 打包）看卡在哪，
+   用串口 / ADB 抓日志；
+2. 逐项验证显示、触控/笔、音频（q6apm/wcd938x）、USB-C DP、Wi-Fi（ath11k）、
+   相机（iris/camss/imx596 等）、指纹；
+3. 把真机发现的问题修回主线代码，每修一项就由 `build-full` 重新编译。
 
 ## Building
 
-Push to `main` or run the `build` workflow manually with a `kernel_tag`. Artifacts:
-`Image`, `sm8475-xiaomi-liuqin.dtb`, `modules.tar.zst` (ChromaOS layout).
+全量移植构建（推荐）：
 
+1. Actions → **build-full** → Run workflow；
+2. 填 `kernel_tag`（默认 `v7.4-rc6`）、`kit_ref`（默认固定到 kit commit
+   `4142bd58…`，保证可复现）、`release_tag`（例如 `v0.3-mainline-v7.4-rc6`；
+   留空则只编译上传 artifact，不发布）；
+3. 产物：`Image`、`sm8475-xiaomi-liuqin.dtb`、`modules.tar.zst`（ChromaOS 布局
+   `<kver>/…`）、`kernel.release`、`SHA256SUMS.txt`。
 
-## 全量驱动移植（kit 100 补丁 → 主线 v7.4-rc6）当前状态
+旧增量路线 `build.yml` 仍保留：push 到 `main` 或手动运行 `build`，只覆盖
+`scripts/apply-liuqin-drivers.sh` 里的白名单驱动。
+
+### 全量移植路线说明
 
 路线：以 v7.3.6 为基线，把 kit 打完 100 个补丁的树与主线 v7.4-rc6 逐文件三方合并
-（`.github/workflows/merge-port.yml`）。
+（`build-full.yml`）。
 
 - 274 个改动文件：166 自动合并、54 新文件直接拷、26 有冲突、1 跳过
 - 冲突策略：保留主线 7.4 文件（API 新），只把 kit 的增量补丁干净套上去；
-  显示栈文件改用已在增量路线验证过的 `patches/display.patch`
-- 试编译剩余错误：**41 个**（从最初 fuzz 套的 885 个降下来）
+  显示栈文件改用已在增量路线验证过的 `patches/display.patch`，其余 API 漂移由
+  `patches/port-7.4-api.patch` 手工补齐
+- 试过用 fuzz 把头文件整套套到 7.4：错误从 41 涨到 960，已回退，所以逐条手工合并
 
-剩余错误集中在 kit 对 7.3.6 头文件做的扩展，7.4 变了：
+`port-7.4-api.patch` 处理的主要漂移：
 
-| 文件/API | 问题 |
+| 文件/API | 处理 |
 | --- | --- |
-| `include/drm/drm_panel.h` | `drm_panel_funcs.{prepare,apply}_live_refresh`、`recover_touch`、`finish_touch_recovery` |
-| `include/drm/drm_bridge.h` | `drm_panel_bridge_live_refresh_{begin,end,apply}`、`drm_bridge_is_panel`、`get_first_frame_cookie`、`complete_first_frame` |
-| `include/drm/drm_mipi_dsi.h` | `mipi_dsi_host_ops.get_refresh_rate`、`MIPI_DSI_MODE_LIVE_VFP` |
-| `include/linux/pwrseq/provider.h` | `pwrseq_target_data.set_retention` |
-| `drivers/media/i2c/imx596.c` | v4l2 subdev 回调多了 `client_info` 参数 |
-| `drivers/gpu/drm/msm/dp/*` | `msm_dp_panel_get` 签名、`struct msm_dp.audio_enabled` |
-
-这些是真正的“API 漂移”手工活，下一步：把这些头文件的 kit 增量逐条并进 7.4 头文件，
-或者给使用方（panel 驱动 / dpu 编码器 / nt36523 触控）改写 7.4 风格的调用。
-
-试过用 fuzz 把头文件整套套到 7.4 上：错误反而从 41 涨到 960（hunk 错位），已回退。
-所以这部分只能逐条手工合并，不能自动化。
-
-**当前可交付的构建**是 `build.yml`（增量路线，编得过、有 Release）：
-v0.2-mainline-v7.4-rc6，已含 DTS + pinctrl-sm8475 + nt36523 触控 + hid-nanosic +
-fpc1020 + eUSB2 中继 + qseecom + 显示栈（nt36532 面板 / dsi / drm_panel 字段）。
+| `drm_panel.h` / `drm_panel.c` | `prepare/apply_live_refresh`、`recover_touch`、`finish_touch_recovery`；panel bridge 的 live-refresh 与首帧 cookie 包装（7.4 已把 panel bridge 从 `drm_bridge.c` 搬进 `drm_panel.c`） |
+| `drm_mipi_dsi.h` | `mipi_dsi_host_ops.get_refresh_rate`、`MIPI_DSI_MODE_LIVE_VFP` |
+| `pwrseq/provider.h` / `core.c` | `pwrseq_target_data.set_retention`、`pwrseq_set_retention()` |
+| `iris_platform_*` | SM8450 平台数据（VPU2 固件/解码格式/安全编码器字段）、`slice_caps` 等 7.4 新字段 |
+| `imx596.c` | v4l2 subdev 回调新增的 `client_info` 参数 |
+| `dp_display.*` / `dp_panel.h` | 恢复 7.4 的 `msm_dp_panel_get` 签名与 `audio_enabled`；在 7.4 DP 上补回首帧音频链路 |
+| `qcom_q6v5_pas.c` / `q6dsp-lpass-clocks.c` | kit 的 `liuqin_audio_*` 状态机/PM 注册与 `q6dsp_clock_recover()` |

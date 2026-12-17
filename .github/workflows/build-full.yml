@@ -1,7 +1,9 @@
-name: merge-port
+name: build-full
 
-# 三方合并实验：以 v7.3.6 为基线，把 kit 的 100 补丁树（theirs）与主线 v7.4-rc6（ours）
-# 按文件做 git merge-file；新文件直接拷；结果里冲突文件单独列出，再试编译。
+# 全量移植正式构建：以 v7.3.6 为基线，把 liuqin-linux-kit 的 100 个补丁树（theirs）
+# 与主线 v7.4-rc6（ours）逐文件做 git merge-file；冲突保留主线 7.4，
+# 再用 patches/display.patch 与 patches/port-7.4-api.patch 补齐 API。
+# 编出 Image + dtb + modules，打包并（传入 release_tag 时）发布 Release。
 on:
   workflow_dispatch:
     inputs:
@@ -11,17 +13,21 @@ on:
       kit_ref:
         required: false
         default: "4142bd5829048612daf828180d919181b603a689"
+      release_tag:
+        description: "非空则把产物发布到该 Release tag"
+        required: false
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   KIT_REPO: https://github.com/wkai343/liuqin-linux-kit.git
 
 jobs:
-  merge:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -126,7 +132,7 @@ jobs:
           for d in det[:40]: print(d)
           PY
 
-      - name: 用已验证的补丁覆盖显示栈/qcom_scm 文件
+      - name: 用已验证的补丁覆盖显示栈文件
         run: |
           set -euxo pipefail
           cd linux74
@@ -142,10 +148,8 @@ jobs:
             drivers/gpu/drm/msm/dsi/dsi.h || true
           git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/display.patch" || \
             echo "display.patch 未完全应用"
-          git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/qcom-scm-qseecom.patch" || \
-            echo "qcom-scm patch 未完全应用"
 
-      - name: 回退 API 漂移文件到主线
+      - name: 回退 DP 文件到主线
         run: |
           set -euxo pipefail
           cd linux74
@@ -158,23 +162,77 @@ jobs:
           cd linux74
           git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/port-7.4-api.patch"
 
-      - name: 试编译（收集错误）
+      - name: 配置
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           cd linux74
           cp "$GITHUB_WORKSPACE/config/linux-7.3-preserve.config" .config
           for f in native-display.config debian.config custom-zram.config; do
             cat "$GITHUB_WORKSPACE/config/$f" >> .config
           done
           scripts/config --file .config -d LOCALVERSION_AUTO
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig >/dev/null 2>&1 || true
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+      - name: 编译 Image + dtb + modules
+        run: |
+          set -euo pipefail
+          cd linux74
           set +e
           make -k ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image dtbs modules > /tmp/build.log 2>&1
-          echo "make exit: $?"
-          echo "=== error 行数 ==="; grep -c 'error:' /tmp/build.log
-          echo "=== build.log 开头 ==="; head -30 /tmp/build.log
-          echo "=== build.log 尾部 ==="; tail -25 /tmp/build.log
-          echo "=== 前 100 个 error ==="; grep 'error:' /tmp/build.log | head -100
-          echo "=== *** 错误 ==="; grep -n '\*\*\*\|Error [0-9]' /tmp/build.log | head -30
-          ls -l arch/arm64/boot/Image arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dtb 2>&1 | head
-          exit 0
+          rc=$?
+          set -e
+          echo "make exit: $rc"
+          if [ "$rc" -ne 0 ]; then
+            echo "=== error 行数 ==="; grep -c 'error:' /tmp/build.log || true
+            echo "=== 前 100 个 error ==="; grep 'error:' /tmp/build.log | head -100 || true
+            echo "=== build.log 尾部 ==="; tail -60 /tmp/build.log || true
+            exit "$rc"
+          fi
+          tail -20 /tmp/build.log
+
+      - name: 打包
+        run: |
+          set -euxo pipefail
+          make -C linux74 -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            INSTALL_MOD_PATH="$GITHUB_WORKSPACE/modroot" INSTALL_MOD_STRIP=1 modules_install
+          KVER=$(make -s -C linux74 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelrelease)
+          echo "KVER=$KVER"
+          mkdir -p out
+          cp linux74/arch/arm64/boot/Image out/
+          cp linux74/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dtb out/
+          tar --zstd -cf out/modules.tar.zst -C modroot/lib/modules .
+          printf '%s\n' "$KVER" > out/kernel.release
+          cd out
+          cp "$GITHUB_WORKSPACE/README.md" README.md
+          sha256sum Image sm8475-xiaomi-liuqin.dtb modules.tar.zst kernel.release > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: 发布 Release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          TAG="${{ inputs.release_tag }}"
+          NOTES="liuqin mainline 全量移植（kit 100 补丁 → 主线 ${{ inputs.kernel_tag || 'v7.4-rc6' }}）。
+          产物：Image、sm8475-xiaomi-liuqin.dtb、modules.tar.zst（ChromaOS 布局 <kver>/…）、kernel.release。
+          已验证 Image + dtb + modules 编译通过；尚未在真机启动验证。"
+          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "${{ github.repository }}" \
+                 --title "liuqin mainline kernel (full kit port) ${{ inputs.kernel_tag || 'v7.4-rc6' }}" \
+                 --notes "$NOTES"
+          cd out
+          gh release upload "$TAG" Image sm8475-xiaomi-liuqin.dtb modules.tar.zst kernel.release SHA256SUMS.txt README.md \
+            -R "${{ github.repository }}" --clobber
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: liuqin-full-port-kernel
+          if-no-files-found: warn
+          path: |
+            out/Image
+            out/sm8475-xiaomi-liuqin.dtb
+            out/modules.tar.zst
+            out/kernel.release
