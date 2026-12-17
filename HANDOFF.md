@@ -68,6 +68,7 @@ Release **`v0.3-mainline-v7.4-rc6`**：`Image`、`sm8475-xiaomi-liuqin.dtb`、
 | --- | --- |
 | `include/drm/drm_panel.h` + `drivers/gpu/drm/drm_panel.c` | `drm_panel_funcs.{prepare,apply}_live_refresh`、`recover_touch`、`finish_touch_recovery`；panel bridge 的 live-refresh 与首帧 cookie 包装 |
 | `include/drm/drm_mipi_dsi.h` | `mipi_dsi_host_ops.get_refresh_rate`、`MIPI_DSI_MODE_LIVE_VFP` |
+| `drivers/gpu/drm/msm/dsi/{dsi_host,dsi_manager,dsi}.*` | 0024 的 live VFP/HFP 时序切换与命令 DMA 调度（DPU 侧已经调用，vmlinux 链接时必须补回） |
 | `include/linux/pwrseq/provider.h` + `core.c` | `pwrseq_target_data.set_retention`、`pwrseq_set_retention()` |
 | `drivers/media/platform/qcom/iris/*` | SM8450 平台数据（`.firmware_desc_gen2` / 7.4 字段）、`resume_without_payload`、`enc_dpb_per_buffer`、`requires_secure_arp`、`enc_drain_no_success` |
 | `drivers/media/i2c/imx596.c` | v4l2 subdev `set_fmt` / `get_selection` 增加 `client_info` 参数 |

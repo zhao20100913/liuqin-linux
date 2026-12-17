@@ -343,6 +343,733 @@
  			      void __iomem *link_base,
  			      void __iomem *mst2link_base,
  			      void __iomem *mst3link_base,
+--- a/drivers/gpu/drm/msm/dsi/dsi.h
++++ b/drivers/gpu/drm/msm/dsi/dsi.h
+@@ -53,13 +53,38 @@
+ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg);
+ int msm_dsi_manager_cmd_xfer_batch(int id, const struct mipi_dsi_msg *msgs,
+ 				   size_t count);
+-bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len);
++int msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len);
++bool msm_dsi_host_live_hfp_matches(struct mipi_dsi_host *host,
++				   const struct drm_display_mode *mode);
++bool msm_dsi_host_live_hfp_ready(struct mipi_dsi_host *host,
++				 const struct drm_display_mode *old);
++void msm_dsi_host_live_hfp_write(struct mipi_dsi_host *host,
++				 const struct drm_display_mode *mode);
++
++bool msm_dsi_host_live_vfp_matches(struct mipi_dsi_host *host, unsigned int vtotal);
++bool msm_dsi_host_live_vfp_ready(struct mipi_dsi_host *host,
++				const struct drm_display_mode *old);
++void msm_dsi_host_live_vfp_write(struct mipi_dsi_host *host, unsigned int vtotal);
++void msm_dsi_host_live_vfp_finish(struct mipi_dsi_host *host,
++				 const struct drm_display_mode *mode);
++
+ int msm_dsi_manager_register(struct msm_dsi *msm_dsi);
+ void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi);
+ void msm_dsi_manager_tpg_enable(void);
+ 
+ int msm_dsi_manager_panel_stage(int id, enum mipi_dsi_panel_stage stage);
+ 
++/* Per-transfer snapshot; the manager owns it under dsi_cmd_lock. */
++struct msm_dsi_cmd_schedule {
++	u32 saved, line, guard, total;
++	bool active;
++};
++
++int msm_dsi_host_cmd_schedule_prepare(struct mipi_dsi_host *host,
++				      struct msm_dsi_cmd_schedule *state);
++int msm_dsi_host_cmd_schedule_finish(struct mipi_dsi_host *host,
++				     struct msm_dsi_cmd_schedule *state);
++
+ /* dsi host */
+ struct msm_dsi_host;
+ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -21,11 +21,13 @@
+ 
+ #include <video/mipi_display.h>
+ 
++#include <drm/drm_liuqin.h>
+ #include <drm/display/drm_dsc_helper.h>
+ #include <drm/drm_of.h>
+ 
+ #include "dsi.h"
+ #include "dsi_cmd_batch.h"
++#include "dsi_cmd_schedule.h"
+ #include "dsi.xml.h"
+ #include "sfpb.xml.h"
+ #include "dsi_cfg.h"
+@@ -167,6 +169,7 @@
+ 	struct regmap *sfpb;
+ 
+ 	struct drm_display_mode *mode;
++	unsigned int refresh_rate;
+ 	struct drm_dsc_config *dsc;
+ 	unsigned int dsc_slice_per_pkt;
+ 
+@@ -184,6 +187,7 @@
+ 	bool cphy_mode;
+ 
+ 	u32 dma_cmd_ctrl_restore;
++	bool cmd_dma_scheduled;
+ 
+ 	bool registered;
+ 	bool power_on;
+@@ -652,13 +656,35 @@
+ 	return pclk_rate;
+ }
+ 
++/* The qualified M81 modes all use the existing 120 Hz link frequency.
++ * Integer-kHz DRM clocks introduce sub-kHz differences after DSC scaling.
++ * Do not retune the bonded PLL for these: a different VCO/post-divider pair
++ * has produced a doubled hardware scan rate despite the same CCF rate.
++ */
++static unsigned long dsi_host_pclk_rate(struct msm_dsi_host *host,
++					bool bonded,
++					const struct drm_display_mode *mode)
++{
++	unsigned long rate = dsi_get_pclk_rate(mode, host->dsc, bonded);
++
++	if (bonded && (host->mode_flags & MIPI_DSI_MODE_PANEL_STAGES) &&
++	    (host->mode_flags & MIPI_DSI_MODE_VIDEO_BURST) &&
++	    host->lanes == 4 && host->dsc &&
++	    host->dsc->bits_per_component == 8 &&
++	    host->dsc->bits_per_pixel == (8 << 4) &&
++	    mode->hdisplay == 1800 && mode->vdisplay == 2880 &&
++	    rate >= 167838200UL && rate <= 167839100UL)
++		return 167838626UL;
++	return rate;
++}
++
+ unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_dsi,
+ 				    const struct drm_display_mode *mode)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 	u8 lanes = msm_host->lanes;
+ 	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
+-	unsigned long pclk_rate = dsi_get_pclk_rate(mode, msm_host->dsc, is_bonded_dsi);
++	unsigned long pclk_rate = dsi_host_pclk_rate(msm_host, is_bonded_dsi, mode);
+ 	unsigned long pclk_bpp;
+ 
+ 	if (lanes == 0) {
+@@ -677,7 +703,7 @@
+ 
+ static void dsi_calc_pclk(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+ {
+-	msm_host->pixel_clk_rate = dsi_get_pclk_rate(msm_host->mode, msm_host->dsc, is_bonded_dsi);
++	msm_host->pixel_clk_rate = dsi_host_pclk_rate(msm_host, is_bonded_dsi, msm_host->mode);
+ 	msm_host->byte_clk_rate = dsi_byte_clk_get_rate(&msm_host->base, is_bonded_dsi,
+ 							msm_host->mode);
+ 
+@@ -1461,7 +1487,7 @@
+ 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+ 	int ret;
+ 	uint64_t dma_base;
+-	bool triggered;
++	int triggered;
+ 
+ 	ret = cfg_hnd->ops->dma_base_get(msm_host, &dma_base);
+ 	if (ret) {
+@@ -1471,10 +1497,13 @@
+ 
+ 	reinit_completion(&msm_host->dma_comp);
+ 
+-	dsi_wait4video_eng_busy(msm_host);
++	if (!msm_host->cmd_dma_scheduled)
++		dsi_wait4video_eng_busy(msm_host);
+ 
+ 	triggered = msm_dsi_manager_cmd_xfer_trigger(
+ 						msm_host->id, dma_base, len);
++	if (triggered < 0)
++		return triggered;
+ 	if (triggered) {
+ 		ret = wait_for_completion_timeout(&msm_host->dma_comp,
+ 					msecs_to_jiffies(200));
+@@ -1831,7 +1860,168 @@
+ 	return msm_dsi_manager_panel_stage(msm_host->id, stage);
+ }
+ 
++/*
++ * The SM8450 6G host's resource starts four bytes before the register
++ * base used by dsi_read/write. Vendor resource offsets are 0x1e8/0x1e4.
++ */
++#define DSI_VIDEO_TIMING_DB_MODE	0x1e4
++#define DSI_VIDEO_TIMING_FLUSH		0x1e0
++#define LIUQIN_DSI_LINE_CLOCKS		448
++
++bool msm_dsi_host_live_hfp_matches(struct mipi_dsi_host *host,
++				   const struct drm_display_mode *mode)
++{
++	struct msm_dsi_host *h = to_msm_dsi_host(host);
++	const struct { u32 reg, expected; } checks[] = {
++		{ REG_DSI_TOTAL, DSI_TOTAL_H_TOTAL(liuqin_line_clocks(mode) - 1) |
++				 DSI_TOTAL_V_TOTAL(mode->vtotal - 1) },
++		{ REG_DSI_ACTIVE_H, DSI_ACTIVE_H_START(48) | DSI_ACTIVE_H_END(348) },
++		{ REG_DSI_ACTIVE_V, DSI_ACTIVE_V_START(216) | DSI_ACTIVE_V_END(3096) },
++		{ REG_DSI_ACTIVE_HSYNC, DSI_ACTIVE_HSYNC_END(2) },
++		{ REG_DSI_ACTIVE_VSYNC_HPOS, 0 },
++		{ REG_DSI_ACTIVE_VSYNC_VPOS, DSI_ACTIVE_VSYNC_VPOS_END(2) },
++	};
++	unsigned int i;
++	u32 value;
++
++	for (i = 0; i < ARRAY_SIZE(checks); i++) {
++		value = dsi_read(h, checks[i].reg);
++		if (value != checks[i].expected) {
++			pr_info("Liuqin live reject: stage=dsi-timing host=%d reg=%#x actual=%#x expected=%#x rate=%d\n",
++				h->id, checks[i].reg, value, checks[i].expected,
++				drm_mode_vrefresh(mode));
++			return false;
++		}
++	}
++	return true;
++}
++
++bool msm_dsi_host_live_hfp_ready(struct mipi_dsi_host *host,
++				 const struct drm_display_mode *old)
++{
++	struct msm_dsi_host *h = to_msm_dsi_host(host);
++	const unsigned long target_pixel = 167838626UL, target_byte = 125878969UL;
++	const unsigned long tolerance = 100; /* Less than one ppm; PLL rounding only. */
++	unsigned long actual_pixel, actual_byte;
++	u32 ctrl, db;
++
++	if (!h->power_on || !h->enabled || !h->mode ||
++	    !(h->mode_flags & MIPI_DSI_MODE_LIVE_VFP) ||
++	    !drm_mode_equal(h->mode, old) || h->lanes != 4 || !h->dsc ||
++	    h->dsc->bits_per_component != 8 || h->dsc->bits_per_pixel != (8 << 4)) {
++		pr_info("Liuqin live reject: stage=dsi-state host=%d power=%d enabled=%d mode=%d flags=%#lx lanes=%u bpc=%u bpp=%u\n",
++			h->id, h->power_on, h->enabled,
++			h->mode && drm_mode_equal(h->mode, old), h->mode_flags,
++			h->lanes, h->dsc ? h->dsc->bits_per_component : 0,
++			h->dsc ? h->dsc->bits_per_pixel : 0);
++		return false;
++	}
++
++	/*
++	 * A new round_rate query depends on the current parent/divider state;
++	 * it need not reproduce the rate chosen when enabling the bonded PLL.
++	 * Validate the running clocks, retaining an exact stored/actual byte
++	 * match and a sub-ppm bound around the qualified M81 link frequency.
++	 */
++	actual_pixel = clk_get_rate(h->pixel_clk);
++	actual_byte = clk_get_rate(h->byte_clk);
++	if (h->pixel_clk_rate != target_pixel ||
++	    h->byte_clk_rate < target_byte - tolerance ||
++	    h->byte_clk_rate > target_byte + tolerance ||
++	    actual_byte != h->byte_clk_rate ||
++	    actual_pixel < target_pixel - tolerance ||
++	    actual_pixel > target_pixel + tolerance) {
++		pr_info("Liuqin live reject: stage=dsi-clock host=%d pixel=%lu byte=%lu actual_pixel=%lu actual_byte=%lu target_pixel=%lu target_byte=%lu tolerance=%lu\n",
++			h->id, h->pixel_clk_rate, h->byte_clk_rate, actual_pixel, actual_byte,
++			target_pixel, target_byte, tolerance);
++		return false;
++	}
++	ctrl = dsi_read(h, REG_DSI_CTRL);
++	db = dsi_read(h, DSI_VIDEO_TIMING_DB_MODE);
++	if ((ctrl & (DSI_CTRL_ENABLE | DSI_CTRL_VID_MODE_EN)) !=
++	    (DSI_CTRL_ENABLE | DSI_CTRL_VID_MODE_EN) || db) {
++		pr_info("Liuqin live reject: stage=dsi-engine host=%d ctrl=%#x db=%#x\n",
++			h->id, ctrl, db);
++		return false;
++	}
++	return msm_dsi_host_live_hfp_matches(host, old);
++}
++
++void msm_dsi_host_live_hfp_write(struct mipi_dsi_host *host,
++				 const struct drm_display_mode *mode)
++{
++	struct msm_dsi_host *h = to_msm_dsi_host(host);
++
++	dsi_write(h, DSI_VIDEO_TIMING_DB_MODE, 1);
++	wmb(); /* Enable shadow timing before the complete video timing group. */
++	/* Match downstream set_video_timing(), including unchanged active/sync fields. */
++	dsi_write(h, REG_DSI_ACTIVE_H, DSI_ACTIVE_H_START(48) | DSI_ACTIVE_H_END(348));
++	dsi_write(h, REG_DSI_ACTIVE_V, DSI_ACTIVE_V_START(216) | DSI_ACTIVE_V_END(3096));
++	dsi_write(h, REG_DSI_TOTAL, DSI_TOTAL_H_TOTAL(liuqin_line_clocks(mode) - 1) |
++		  DSI_TOTAL_V_TOTAL(mode->vtotal - 1));
++	dsi_write(h, REG_DSI_ACTIVE_HSYNC, DSI_ACTIVE_HSYNC_END(2));
++	dsi_write(h, REG_DSI_ACTIVE_VSYNC_HPOS, 0);
++	dsi_write(h, REG_DSI_ACTIVE_VSYNC_VPOS, DSI_ACTIVE_VSYNC_VPOS_END(2));
++	wmb(); /* Publish all shadow timing registers before requesting their latch. */
++	dsi_write(h, DSI_VIDEO_TIMING_FLUSH, 1);
++}
++
++bool msm_dsi_host_live_vfp_matches(struct mipi_dsi_host *host, unsigned int vtotal)
++{
++	struct msm_dsi_host *h = to_msm_dsi_host(host);
++	u32 total = DSI_TOTAL_H_TOTAL(LIUQIN_DSI_LINE_CLOCKS - 1) |
++		    DSI_TOTAL_V_TOTAL(vtotal - 1);
++
++	return dsi_read(h, REG_DSI_TOTAL) == total;
++}
++
++bool msm_dsi_host_live_vfp_ready(struct mipi_dsi_host *host,
++				const struct drm_display_mode *old)
++{
++	struct msm_dsi_host *h = to_msm_dsi_host(host);
++	u32 ctrl;
++
++	if (!h->power_on || !h->enabled || !h->mode ||
++	    !(h->mode_flags & MIPI_DSI_MODE_LIVE_VFP) ||
++	    !drm_mode_equal(h->mode, old))
++		return false;
++
++	ctrl = dsi_read(h, REG_DSI_CTRL);
++	return (ctrl & (DSI_CTRL_ENABLE | DSI_CTRL_VID_MODE_EN)) ==
++		       (DSI_CTRL_ENABLE | DSI_CTRL_VID_MODE_EN) &&
++	       msm_dsi_host_live_vfp_matches(host, old->vtotal) &&
++	       !dsi_read(h, DSI_VIDEO_TIMING_DB_MODE);
++}
++
++void msm_dsi_host_live_vfp_write(struct mipi_dsi_host *host, unsigned int vtotal)
++{
++	struct msm_dsi_host *h = to_msm_dsi_host(host);
++
++	dsi_write(h, DSI_VIDEO_TIMING_DB_MODE, 1);
++	dsi_write(h, REG_DSI_TOTAL, DSI_TOTAL_H_TOTAL(LIUQIN_DSI_LINE_CLOCKS - 1) |
++		  DSI_TOTAL_V_TOTAL(vtotal - 1));
++	dsi_write(h, DSI_VIDEO_TIMING_FLUSH, 1);
++}
++
++void msm_dsi_host_live_vfp_finish(struct mipi_dsi_host *host,
++				 const struct drm_display_mode *mode)
++{
++	struct msm_dsi_host *h = to_msm_dsi_host(host);
++
++	dsi_write(h, DSI_VIDEO_TIMING_DB_MODE, 0);
++	if (mode) {
++		drm_mode_copy(h->mode, mode);
++		WRITE_ONCE(h->refresh_rate, drm_mode_vrefresh(mode));
++	}
++}
++
++static int dsi_host_get_refresh_rate(struct mipi_dsi_host *host)
++{
++	return READ_ONCE(to_msm_dsi_host(host)->refresh_rate);
++}
++
+ static const struct mipi_dsi_host_ops dsi_host_ops = {
++	.get_refresh_rate = dsi_host_get_refresh_rate,
+ 	.attach = dsi_host_attach,
+ 	.detach = dsi_host_detach,
+ 	.transfer = dsi_host_transfer,
+@@ -2261,6 +2451,69 @@
+ 	pm_runtime_put(&msm_host->pdev->dev);
+ }
+ 
++/* Raw 6G offset 0x100, after the host's +4-byte base adjustment. */
++#define LIUQIN_DMA_SCHEDULE_CTRL 0xfc
++#define LIUQIN_DMA_SCHEDULE_MASK (BIT(28) | GENMASK(15, 0))
++
++int msm_dsi_host_cmd_schedule_prepare(struct mipi_dsi_host *host,
++				      struct msm_dsi_cmd_schedule *state)
++{
++	struct msm_dsi_host *h = to_msm_dsi_host(host);
++	int ret;
++
++	if (!h->power_on || !h->enabled ||
++	    !(h->mode_flags & MIPI_DSI_MODE_VIDEO))
++		return 0;
++	ret = dsi_cmd_schedule_calculate(h->mode, &state->line, &state->guard);
++	if (ret)
++		return ret;
++	state->total = h->mode->vtotal;
++	state->saved = dsi_read(h, LIUQIN_DMA_SCHEDULE_CTRL);
++	state->active = true;
++	h->cmd_dma_scheduled = true;
++	dsi_write(h, LIUQIN_DMA_SCHEDULE_CTRL,
++		  (state->saved & ~LIUQIN_DMA_SCHEDULE_MASK) | BIT(28) |
++			  state->line);
++	/* Read back before either DMA can be armed. Preserve unrelated bits. */
++	if (dsi_read(h, LIUQIN_DMA_SCHEDULE_CTRL) !=
++	    ((state->saved & ~LIUQIN_DMA_SCHEDULE_MASK) | BIT(28) |
++	     state->line))
++		return -EIO;
++	dev_info_once(&h->pdev->dev,
++		      "Liuqin command schedule: line %u guard %u total %u\n",
++		      state->line, state->guard, state->total);
++	return 1;
++}
++
++int msm_dsi_host_cmd_schedule_finish(struct mipi_dsi_host *host,
++				     struct msm_dsi_cmd_schedule *state)
++{
++	struct msm_dsi_host *h = to_msm_dsi_host(host);
++	u32 status, ctrl;
++	int ret;
++
++	if (!state->active)
++		return 0;
++	/* Check the non-trigger link too; do not remove scheduling while busy. */
++	ret = readl_poll_timeout(h->ctrl_base + REG_DSI_STATUS0, status,
++				 !(status & DSI_STATUS0_CMD_MODE_DMA_BUSY), 50,
++				 20000);
++	if (ret) {
++		/* Abort only the command engine; keep video, PHY and rails intact. */
++		ctrl = dsi_read(h, REG_DSI_CTRL);
++		dsi_write(h, REG_DSI_CTRL, ctrl & ~DSI_CTRL_CMD_MODE_EN);
++		/* Complete command-engine abort before removing scheduling. */
++		wmb();
++		dev_err_ratelimited(
++			&h->pdev->dev,
++			"Liuqin command schedule DMA busy timeout\n");
++	}
++	dsi_write(h, LIUQIN_DMA_SCHEDULE_CTRL, state->saved);
++	h->cmd_dma_scheduled = false;
++	state->active = false;
++	return ret;
++}
++
+ int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
+ 				const struct mipi_dsi_msg *msg)
+ {
+@@ -2687,6 +2940,7 @@
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++	WRITE_ONCE(msm_host->refresh_rate, 0);
+ 	if (msm_host->mode) {
+ 		drm_mode_destroy(msm_host->dev, msm_host->mode);
+ 		msm_host->mode = NULL;
+@@ -2698,6 +2952,7 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	WRITE_ONCE(msm_host->refresh_rate, drm_mode_vrefresh(mode));
+ 	return 0;
+ }
+ 
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include <linux/module.h>
++#include <linux/delay.h>
++#include <linux/ktime.h>
++#include <linux/irqflags.h>
+ #include <linux/of_address.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+@@ -12,6 +15,10 @@
+ 
+ #include "msm_kms.h"
+ #include "dsi.h"
++#include "dsi_cmd_schedule.h"
++#ifdef CONFIG_DRM_MSM_DPU
++#include "disp/dpu1/dpu_encoder.h"
++#endif
+ 
+ #define DSI_CLOCK_MASTER	DSI_0
+ #define DSI_CLOCK_SLAVE		DSI_1
+@@ -31,11 +38,18 @@
+ 	bool is_bonded_dsi;
+ 	bool is_sync_needed;
+ 	int master_dsi_link_id;
++	struct drm_encoder *encoder;
+ };
+ 
+ static struct msm_dsi_manager msm_dsim_glb;
+ /* Serialize both hosts, so a read cannot disturb a bonded write group. */
+ static DEFINE_MUTEX(dsi_cmd_lock);
++static bool liuqin_cmd_dma_schedule;
++module_param(liuqin_cmd_dma_schedule, bool, 0400);
++MODULE_PARM_DESC(liuqin_cmd_dma_schedule,
++		 "Schedule running-video command DMA on the Liuqin bonded pair");
++/* Only set inside a synchronous write transfer, under dsi_cmd_lock. */
++static struct msm_dsi_cmd_schedule *liuqin_active_schedule;
+ 
+ #define IS_BONDED_DSI()		(msm_dsim_glb.is_bonded_dsi)
+ #define IS_SYNC_NEEDED()	(msm_dsim_glb.is_sync_needed)
+@@ -328,6 +342,156 @@
+ 	return true;
+ }
+ 
++bool msm_dsi_live_vfp_supported(struct msm_dsi *master)
++{
++	int i;
++
++	if (!master || master != dsi_mgr_get_dsi(DSI_CLOCK_MASTER) ||
++	    !liuqin_dsi_requested())
++		return false;
++
++	for (i = 0; i < DSI_MAX; i++) {
++		struct mipi_dsi_host *host = dsi_mgr_get_dsi(i)->host;
++
++		if (!(msm_dsi_host_get_mode_flags(host) & MIPI_DSI_MODE_LIVE_VFP))
++			return false;
++	}
++
++	return true;
++}
++
++/* Serialize both timing updates with commands to either panel link. */
++bool msm_dsi_live_vfp_begin(struct msm_dsi *master, const struct drm_display_mode *old)
++{
++	int i;
++
++	if (!msm_dsi_live_vfp_supported(master))
++		return false;
++
++	mutex_lock(&dsi_cmd_lock);
++	if (!liuqin_dsi.active || !liuqin_dsi.powered || liuqin_dsi.gated ||
++	    liuqin_dsi.video != (BIT(DSI_0) | BIT(DSI_1)))
++		goto fail;
++	for (i = 0; i < DSI_MAX; i++) {
++		if (!msm_dsi_host_live_vfp_ready(dsi_mgr_get_dsi(i)->host, old))
++			goto fail;
++	}
++	return true;
++
++fail:
++	mutex_unlock(&dsi_cmd_lock);
++	return false;
++}
++
++void msm_dsi_live_vfp_write(unsigned int vtotal)
++{
++	int i;
++
++	lockdep_assert_held(&dsi_cmd_lock);
++	/* Clock master first, followed by the other bonded host. */
++	for (i = 0; i < DSI_MAX; i++)
++		msm_dsi_host_live_vfp_write(dsi_mgr_get_dsi(i)->host, vtotal);
++}
++
++bool msm_dsi_live_vfp_end(bool programmed, const struct drm_display_mode *mode)
++{
++	int i;
++
++	lockdep_assert_held(&dsi_cmd_lock);
++	if (mode) {
++		for (i = 0; i < DSI_MAX; i++) {
++			if (!msm_dsi_host_live_vfp_matches(dsi_mgr_get_dsi(i)->host,
++							  mode->vtotal)) {
++				mode = NULL;
++				break;
++			}
++		}
++	}
++	if (programmed)
++		for (i = 0; i < DSI_MAX; i++)
++			msm_dsi_host_live_vfp_finish(dsi_mgr_get_dsi(i)->host, mode);
++	mutex_unlock(&dsi_cmd_lock);
++	return mode != NULL;
++}
++
++/* Serialize both timing updates with commands to either panel link. */
++bool msm_dsi_live_hfp_begin(struct msm_dsi *master, const struct drm_display_mode *old)
++{
++	int i;
++
++	if (!msm_dsi_live_vfp_supported(master)) {
++		pr_info("Liuqin live reject: stage=dsi-manager reason=unsupported\n");
++		return false;
++	}
++
++	mutex_lock(&dsi_cmd_lock);
++	if (!liuqin_dsi.active || !liuqin_dsi.powered || liuqin_dsi.gated ||
++	    liuqin_dsi.video != (BIT(DSI_0) | BIT(DSI_1))) {
++		pr_info("Liuqin live reject: stage=dsi-manager active=%d powered=%d gated=%d video=%#x\n",
++			liuqin_dsi.active, liuqin_dsi.powered, liuqin_dsi.gated, liuqin_dsi.video);
++		goto fail;
++	}
++	for (i = 0; i < DSI_MAX; i++) {
++		if (!msm_dsi_host_live_hfp_ready(dsi_mgr_get_dsi(i)->host, old))
++			goto fail;
++	}
++	return true;
++
++fail:
++	mutex_unlock(&dsi_cmd_lock);
++	return false;
++}
++
++void msm_dsi_live_hfp_write(const struct drm_display_mode *mode)
++{
++	int i;
++
++	lockdep_assert_held(&dsi_cmd_lock);
++	/* Clock master first, followed by the other bonded host. */
++	for (i = 0; i < DSI_MAX; i++)
++		msm_dsi_host_live_hfp_write(dsi_mgr_get_dsi(i)->host, mode);
++}
++
++/* The panel lock spans this gap, allowing its scan group to acquire the
++ * command lock without waiting an extra frame for timing confirmation.
++ */
++void msm_dsi_live_hfp_release(void)
++{
++	lockdep_assert_held(&dsi_cmd_lock);
++	mutex_unlock(&dsi_cmd_lock);
++}
++
++bool msm_dsi_live_hfp_end(bool programmed, const struct drm_display_mode *mode)
++{
++	int i;
++
++	mutex_lock(&dsi_cmd_lock);
++	if (mode) {
++		for (i = 0; i < DSI_MAX; i++) {
++			if (!msm_dsi_host_live_hfp_matches(dsi_mgr_get_dsi(i)->host,
++							  mode)) {
++				mode = NULL;
++				break;
++			}
++		}
++	}
++	if (programmed) {
++		for (i = 0; i < DSI_MAX; i++) {
++			/* Downstream dsi_ctrl_timing_db_update() waits after MDP
++			 * completion: that boundary can precede panel vsync.
++			 * Keep its per-host margin before disabling timing DB,
++			 * including cleanup of a partially programmed change.
++			 */
++			usleep_range(2000, 2010);
++			msm_dsi_host_live_vfp_finish(dsi_mgr_get_dsi(i)->host, mode);
++			wmb();
++			pr_info("Liuqin live settle: host=%d guard_us=2000\n", i);
++		}
++	}
++	mutex_unlock(&dsi_cmd_lock);
++	return mode != NULL;
++}
++
+ static int liuqin_dsi_set_gating(bool on)
+ {
+ 	struct device *dev = &dsi_mgr_get_dsi(DSI_CLOCK_MASTER)->pdev->dev;
+@@ -746,6 +910,9 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (IS_MASTER_DSI_LINK(msm_dsi->id))
++		msm_dsim_glb.encoder = encoder;
++
+ 	connector = drm_bridge_connector_init(dev, encoder);
+ 	if (IS_ERR(connector)) {
+ 		DRM_ERROR("Unable to create bridge connector\n");
+@@ -763,7 +930,8 @@
+ 	struct mipi_dsi_host *host = msm_dsi->host;
+ 	bool is_read = (msg->rx_buf && msg->rx_len);
+ 	bool need_sync = (IS_SYNC_NEEDED() && !is_read);
+-	int ret;
++	struct msm_dsi_cmd_schedule schedule[DSI_MAX] = {};
++	int ret, next, i;
+ 
+ 	if (!msg->tx_buf || !msg->tx_len)
+ 		return 0;
+@@ -798,12 +966,43 @@
+ 		goto restore_host0;
+ 	}
+ 
++	if (liuqin_cmd_dma_schedule && need_sync && id == DSI_1 &&
++	    liuqin_dsi_requested() && liuqin_dsi.powered &&
++	    liuqin_dsi.video == (BIT(DSI_0) | BIT(DSI_1))) {
++		for (i = 0; i < DSI_MAX; i++) {
++			ret = msm_dsi_host_cmd_schedule_prepare(
++				dsi_mgr_get_dsi(i)->host, &schedule[i]);
++			if (ret < 0)
++				goto finish_schedule;
++		}
++		if (schedule[0].active != schedule[1].active ||
++		    (schedule[0].active &&
++		     (schedule[0].line != schedule[1].line ||
++		      schedule[0].guard != schedule[1].guard ||
++		      schedule[0].total != schedule[1].total))) {
++			ret = -EINVAL;
++			goto finish_schedule;
++		}
++		if (schedule[0].active)
++			liuqin_active_schedule = schedule;
++	}
++
+ 	if (batch)
+ 		ret = msm_dsi_host_cmd_tx_batch(host, batch, count);
+ 	else
+ 		ret = is_read ? msm_dsi_host_cmd_rx(host, msg) :
+ 				msm_dsi_host_cmd_tx(host, msg);
+ 
++finish_schedule:
++	liuqin_active_schedule = NULL;
++	for (i = DSI_MAX - 1; i >= 0; i--) {
++		if (!schedule[i].active)
++			continue;
++		next = msm_dsi_host_cmd_schedule_finish(
++			dsi_mgr_get_dsi(i)->host, &schedule[i]);
++		if (ret >= 0 && next < 0)
++			ret = next;
++	}
+ 	msm_dsi_host_xfer_restore(host, msg);
+ 
+ restore_host0:
+@@ -836,7 +1035,7 @@
+ 	return ret;
+ }
+ 
+-bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len)
++int msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len)
+ {
+ 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+ 	struct msm_dsi *msm_dsi0 = dsi_mgr_get_dsi(DSI_0);
+@@ -845,6 +1044,46 @@
+ 	if (IS_SYNC_NEEDED() && (id == DSI_0))
+ 		return false;
+ 
++	if (liuqin_active_schedule) {
++#ifdef CONFIG_DRM_MSM_DPU
++		struct msm_dsi_cmd_schedule *s = liuqin_active_schedule;
++		ktime_t deadline = ktime_add_ms(ktime_get(), 50);
++		unsigned long flags;
++		u32 lines[DSI_MAX];
++		int ret;
++
++		if (id != DSI_1 || !msm_dsi0 || !msm_dsim_glb.encoder)
++			return -EINVAL;
++		do {
++			/* Keep the final line check and both SW triggers together. */
++			local_irq_save(flags);
++			ret = dpu_encoder_get_cmd_linecounts(
++				msm_dsim_glb.encoder, lines);
++			if (!ret &&
++			    dsi_cmd_schedule_line_safe(lines[0], s[0].line,
++						       s[0].guard,
++						       s[0].total) &&
++			    dsi_cmd_schedule_line_safe(lines[1], s[1].line,
++						       s[1].guard,
++						       s[1].total)) {
++				msm_dsi_host_cmd_xfer_commit(msm_dsi0->host,
++							     dma_base, len);
++				msm_dsi_host_cmd_xfer_commit(host, dma_base,
++							     len);
++				local_irq_restore(flags);
++				return 1;
++			}
++			local_irq_restore(flags);
++			if (ret && ret != -EAGAIN)
++				return ret;
++			usleep_range(50, 100);
++		} while (ktime_before(ktime_get(), deadline));
++		return -ETIMEDOUT;
++#else
++		return -EOPNOTSUPP;
++#endif
++	}
++
+ 	if (IS_SYNC_NEEDED() && msm_dsi0)
+ 		msm_dsi_host_cmd_xfer_commit(msm_dsi0->host, dma_base, len);
+ 
+@@ -898,6 +1137,8 @@
+ 	if (msm_dsi->host)
+ 		msm_dsi_host_unregister(msm_dsi->host);
+ 
++	if (IS_MASTER_DSI_LINK(msm_dsi->id))
++		msm_dsim->encoder = NULL;
+ 	if (msm_dsi->id >= 0)
+ 		msm_dsim->dsi[msm_dsi->id] = NULL;
+ }
 --- a/drivers/media/i2c/imx596.c
 +++ b/drivers/media/i2c/imx596.c
 @@ -779,6 +779,7 @@

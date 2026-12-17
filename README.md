@@ -77,6 +77,7 @@ mainline.
 | --- | --- |
 | `drm_panel.h` / `drm_panel.c` | `prepare/apply_live_refresh`、`recover_touch`、`finish_touch_recovery`；panel bridge 的 live-refresh 与首帧 cookie 包装（7.4 已把 panel bridge 从 `drm_bridge.c` 搬进 `drm_panel.c`） |
 | `drm_mipi_dsi.h` | `mipi_dsi_host_ops.get_refresh_rate`、`MIPI_DSI_MODE_LIVE_VFP` |
+| `msm/dsi/{dsi_host,dsi_manager,dsi}.c` | kit 的 live VFP/HFP 时序切换与命令 DMA 调度（DPU 侧 `dpu_encoder.c` 已经调用）；以及 `get_refresh_rate` |
 | `pwrseq/provider.h` / `core.c` | `pwrseq_target_data.set_retention`、`pwrseq_set_retention()` |
 | `iris_platform_*` | SM8450 平台数据（VPU2 固件/解码格式/安全编码器字段）、`slice_caps` 等 7.4 新字段 |
 | `imx596.c` | v4l2 subdev 回调新增的 `client_info` 参数 |
