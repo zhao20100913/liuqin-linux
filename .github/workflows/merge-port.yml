@@ -139,35 +139,10 @@ jobs:
           git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/qcom-scm-qseecom.patch" || \
             echo "qcom-scm patch 未完全应用"
 
-      - name: 头文件部分应用（无 fuzz）+ 回退 API 漂移文件
+      - name: 回退 API 漂移文件到主线
         run: |
           set -euxo pipefail
           cd linux74
-          python3 - <<'PY'
-          import subprocess, pathlib, shutil
-          K=pathlib.Path("../linux736"); T=pathlib.Path(".")
-          heads=["include/drm/drm_panel.h","include/drm/drm_bridge.h","include/drm/drm_mipi_dsi.h",
-                 "include/linux/pwrseq/provider.h"]
-          for f in heads:
-              tf=T/f
-              if not tf.exists(): continue
-              kd=subprocess.run(["git","-C",str(K),"diff","--",f],capture_output=True).stdout
-              if not kd: continue
-              td=pathlib.Path("/tmp/hdr"); shutil.rmtree(td, ignore_errors=True)
-              (td/f).parent.mkdir(parents=True, exist_ok=True)
-              (td/f).write_bytes(tf.read_bytes())
-              pf=pathlib.Path("/tmp/hdr.diff"); pf.write_bytes(kd)
-              before=(td/f).read_text(errors="replace")
-              rr=subprocess.run(["patch","-p1","--batch","--forward","-r","-","-i",str(pf)],
-                                cwd=str(td), capture_output=True)
-              after=(td/f).read_text(errors="replace")
-              if after!=before:
-                  tf.write_bytes((td/f).read_bytes())
-                  print("headers partial-applied:", f, "rej:", len(list(td.rglob('*.rej'))))
-              else:
-                  print("headers unchanged:", f)
-          PY
-          # 这些文件被 7.3.6 的旧 API 写法改坏（7.4 改了签名）：回退主线版
           git checkout -- drivers/media/i2c/imx596.c 2>/dev/null || true
           git checkout -- drivers/gpu/drm/msm/dp/dp_display.c 2>/dev/null || true
           git checkout -- drivers/gpu/drm/msm/dp/dp_panel.c 2>/dev/null || true
