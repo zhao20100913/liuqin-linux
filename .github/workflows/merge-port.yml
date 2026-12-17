@@ -8,6 +8,9 @@ on:
       kernel_tag:
         required: false
         default: "v7.4-rc6"
+      kit_ref:
+        required: false
+        default: "4142bd5829048612daf828180d919181b603a689"
 
 permissions:
   contents: read
@@ -37,7 +40,10 @@ jobs:
             https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git linux74
           git clone --depth 1 --branch v7.3.6 \
             https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git linux736
-          git clone --depth 1 "$KIT_REPO" kit-src
+          git init kit-src
+          git -C kit-src remote add origin "$KIT_REPO"
+          git -C kit-src fetch --depth 1 origin "${{ inputs.kit_ref }}"
+          git -C kit-src checkout FETCH_HEAD
 
       - name: 套 kit 补丁到 7.3.6
         run: |
@@ -143,9 +149,14 @@ jobs:
         run: |
           set -euxo pipefail
           cd linux74
-          git checkout -- drivers/media/i2c/imx596.c 2>/dev/null || true
           git checkout -- drivers/gpu/drm/msm/dp/dp_display.c 2>/dev/null || true
           git checkout -- drivers/gpu/drm/msm/dp/dp_panel.c 2>/dev/null || true
+
+      - name: 套 7.4 API 适配补丁
+        run: |
+          set -euxo pipefail
+          cd linux74
+          git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/port-7.4-api.patch"
 
       - name: 试编译（收集错误）
         run: |
@@ -163,7 +174,7 @@ jobs:
           echo "=== error 行数 ==="; grep -c 'error:' /tmp/build.log
           echo "=== build.log 开头 ==="; head -30 /tmp/build.log
           echo "=== build.log 尾部 ==="; tail -25 /tmp/build.log
-          echo "=== 前 40 个 error ==="; grep 'error:' /tmp/build.log | head -40
+          echo "=== 前 100 个 error ==="; grep 'error:' /tmp/build.log | head -100
           echo "=== *** 错误 ==="; grep -n '\*\*\*\|Error [0-9]' /tmp/build.log | head -30
           ls -l arch/arm64/boot/Image arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dtb 2>&1 | head
           exit 0

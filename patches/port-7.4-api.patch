@@ -1,0 +1,711 @@
+--- a/drivers/gpu/drm/drm_panel.c
++++ b/drivers/gpu/drm/drm_panel.c
+@@ -245,6 +245,102 @@
+ EXPORT_SYMBOL(drm_bridge_is_panel);
+ 
+ /**
++ * drm_panel_bridge_get_first_frame_cookie - snapshot a deferred backlight
++ * @bridge: bridge in an encoder's chain
++ *
++ * Return: Pending panel generation, or zero for other bridges and panels.
++ */
++unsigned int drm_panel_bridge_get_first_frame_cookie(struct drm_bridge *bridge)
++{
++	if (!drm_bridge_is_panel(bridge))
++		return 0;
++	return drm_panel_get_first_frame_cookie(drm_bridge_to_panel(bridge));
++}
++EXPORT_SYMBOL(drm_panel_bridge_get_first_frame_cookie);
++
++/**
++ * drm_panel_bridge_complete_first_frame - complete a deferred backlight
++ * @bridge: panel bridge
++ * @cookie: generation captured before waiting for successful pixel transmission
++ */
++void drm_panel_bridge_complete_first_frame(struct drm_bridge *bridge,
++					 unsigned int cookie)
++{
++	if (drm_bridge_is_panel(bridge))
++		drm_panel_complete_first_frame(drm_bridge_to_panel(bridge), cookie);
++}
++EXPORT_SYMBOL(drm_panel_bridge_complete_first_frame);
++
++/**
++ * drm_panel_bridge_live_refresh_begin - lock and validate an active panel
++ * @bridge: panel bridge
++ * @old: current mode
++ * @new: requested mode
++ *
++ * Return: Zero with backlight_lock held, or an error without any lock held.
++ * Every success must be paired with drm_panel_bridge_live_refresh_end().
++ */
++int drm_panel_bridge_live_refresh_begin(struct drm_bridge *bridge,
++				       const struct drm_display_mode *old,
++				       const struct drm_display_mode *new)
++{
++	struct drm_panel *panel;
++	int ret = -EOPNOTSUPP;
++
++	if (!drm_bridge_is_panel(bridge))
++		return ret;
++	panel = drm_bridge_to_panel(bridge);
++	if (!panel->funcs || !panel->funcs->prepare_live_refresh ||
++	    !panel->funcs->apply_live_refresh) {
++		dev_info(panel->dev, "Liuqin live reject: stage=bridge reason=missing-callback\n");
++		return ret;
++	}
++
++	mutex_lock(&panel->backlight_lock);
++	if (panel->prepared && panel->enabled && !panel->backlight_pending)
++		ret = panel->funcs->prepare_live_refresh(panel, old, new);
++	else
++		dev_info(panel->dev, "Liuqin live reject: stage=bridge prepared=%d enabled=%d pending=%d\n",
++			 panel->prepared, panel->enabled, panel->backlight_pending);
++	if (ret)
++		mutex_unlock(&panel->backlight_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(drm_panel_bridge_live_refresh_begin);
++
++/**
++ * drm_panel_bridge_live_refresh_apply - send scan commands before timing latch
++ * @bridge: bridge successfully locked by live_refresh_begin
++ * @old: previous mode
++ * @new: pending mode whose host timing has been submitted
++ *
++ * Keeps backlight_lock held. The host command lock must be released.
++ */
++int drm_panel_bridge_live_refresh_apply(struct drm_bridge *bridge,
++				       const struct drm_display_mode *old,
++				       const struct drm_display_mode *new)
++{
++	struct drm_panel *panel = drm_bridge_to_panel(bridge);
++
++	lockdep_assert_held(&panel->backlight_lock);
++	return panel->funcs->apply_live_refresh(panel, old, new);
++}
++EXPORT_SYMBOL_GPL(drm_panel_bridge_live_refresh_apply);
++
++/**
++ * drm_panel_bridge_live_refresh_end - release the running-panel transaction
++ * @bridge: bridge successfully locked by live_refresh_begin
++ */
++void drm_panel_bridge_live_refresh_end(struct drm_bridge *bridge)
++{
++	struct drm_panel *panel = drm_bridge_to_panel(bridge);
++
++	lockdep_assert_held(&panel->backlight_lock);
++	mutex_unlock(&panel->backlight_lock);
++}
++EXPORT_SYMBOL_GPL(drm_panel_bridge_live_refresh_end);
++
++/**
+  * drm_panel_bridge_add - Creates a &drm_bridge and &drm_connector that
+  * just calls the appropriate functions from &drm_panel.
+  *
+@@ -892,6 +988,52 @@
+ EXPORT_SYMBOL(drm_panel_complete_first_frame);
+ 
+ /**
++ * drm_panel_recover_touch - recover an active shared TDDI display
++ * @panel: panel followed by the caller
++ *
++ * The caller must not hold its SPI/input mutex. Do not take follower_lock:
++ * blank/remove holds it while cancelling the caller's resume work. The
++ * backlight lock excludes display commands and the start of panel disable.
++ *
++ * Return: zero, or a negative error. Always pair with finish_touch_recovery.
++ */
++int drm_panel_recover_touch(struct drm_panel *panel)
++{
++	int ret;
++
++	if (!panel || !panel->funcs || !panel->funcs->recover_touch ||
++	    !panel->funcs->finish_touch_recovery)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&panel->backlight_lock);
++	if (!panel->enabled || !panel->prepared || panel->backlight_pending)
++		ret = -EHOSTDOWN;
++	else
++		ret = panel->funcs->recover_touch(panel);
++	mutex_unlock(&panel->backlight_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(drm_panel_recover_touch);
++
++/**
++ * drm_panel_finish_touch_recovery - finish shared TDDI recovery
++ * @panel: panel followed by the caller
++ * @ready: touch firmware has reached stable normal run
++ *
++ * May run after cancellation/disable. No follower or input mutex is held.
++ */
++void drm_panel_finish_touch_recovery(struct drm_panel *panel, bool ready)
++{
++	if (!panel || !panel->funcs || !panel->funcs->finish_touch_recovery)
++		return;
++
++	mutex_lock(&panel->backlight_lock);
++	panel->funcs->finish_touch_recovery(panel, ready);
++	mutex_unlock(&panel->backlight_lock);
++}
++EXPORT_SYMBOL_GPL(drm_panel_finish_touch_recovery);
++
++/**
+  * drm_panel_disable - disable a panel
+  * @panel: DRM panel
+  *
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -16,6 +16,7 @@
+ #include <drm/drm_liuqin.h>
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_bridge.h>
++#include <drm/drm_panel.h>
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_file.h>
+ #include <drm/drm_probe_helper.h>
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -18,6 +18,7 @@
+ 
+ #include <drm/drm_liuqin.h>
+ #include <drm/drm_bridge.h>
++#include <drm/drm_panel.h>
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_file.h>
+ #include <drm/drm_framebuffer.h>
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -69,6 +69,10 @@
+ 	/* wait for audio signaling */
+ 	struct completion audio_comp;
+ 
++	/* Serialize first-frame audio restoration against link teardown. */
++	struct mutex audio_link_lock;
++	bool audio_link_pending;
++
+ 	/* HPD IRQ handling */
+ 	spinlock_t irq_thread_lock;
+ 	u32 hpd_isr_status;
+@@ -453,6 +457,20 @@
+ 							plugged);
+ }
+ 
++static void msm_dp_display_audio_link_disable(struct msm_dp_display_private *dp)
++{
++	int ret;
++
++	guard(mutex)(&dp->audio_link_lock);
++	WRITE_ONCE(dp->audio_link_pending, false);
++	if (dp->audio_supported) {
++		ret = drm_connector_hdmi_audio_link_notify(dp->msm_dp_display.connector, false);
++		if (ret)
++			drm_err(dp->drm_dev, "DP audio backend stop failed: %d\n", ret);
++	}
++	msm_dp_audio_link_disable(dp->audio);
++}
++
+ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
+ {
+ 	struct platform_device *pdev = dp->msm_dp_display.pdev;
+@@ -470,6 +488,8 @@
+ 	if (!dp->plugged)
+ 		return 0;
+ 
++	msm_dp_display_audio_link_disable(dp);
++
+ 	/* Don't forget modes for eDP */
+ 	if (!dp->msm_dp_display.is_edp)
+ 		drm_edid_connector_update(dp->msm_dp_display.connector, NULL);
+@@ -695,6 +715,9 @@
+ 	if (dp->audio_supported) {
+ 		dp->audio->bw_code = drm_dp_link_rate_to_bw_code(rate);
+ 		dp->audio->lane_count = dp->link->link_params.num_lanes;
++		guard(mutex)(&dp->audio_link_lock);
++		/* DPU has not kicked off yet. Restore after its first frame. */
++		WRITE_ONCE(dp->audio_link_pending, true);
+ 	}
+ 
+ 	/* signal the connect event late to synchronize video and display */
+@@ -722,11 +745,39 @@
+ 	msm_dp_display->audio_enabled = false;
+ }
+ 
++void msm_dp_audio_complete_frame(struct msm_dp *msm_dp_display)
++{
++	struct msm_dp_display_private *dp;
++	int ret;
++
++	if (!msm_dp_display)
++		return;
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++	if (!READ_ONCE(dp->audio_link_pending))
++		return;
++
++	guard(mutex)(&dp->audio_link_lock);
++	if (!dp->audio_link_pending)
++		return;
++	WRITE_ONCE(dp->audio_link_pending, false);
++	if (!READ_ONCE(dp->plugged) || !msm_dp_display->power_on || !dp->audio_supported)
++		return;
++
++	msm_dp_audio_link_enable(dp->audio,
++				drm_dp_link_rate_to_bw_code(dp->link->link_params.rate),
++				dp->link->link_params.num_lanes);
++	ret = drm_connector_hdmi_audio_link_notify(msm_dp_display->connector, true);
++	if (ret)
++		drm_err(dp->drm_dev, "DP audio backend restart failed: %d\n", ret);
++}
++
+ static int msm_dp_display_disable(struct msm_dp_display_private *dp,
+ 				  struct msm_dp_panel *msm_dp_panel)
+ {
+ 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+ 
++	msm_dp_display_audio_link_disable(dp);
++
+ 	if (!msm_dp_display->power_on)
+ 		return 0;
+ 
+@@ -1265,6 +1316,7 @@
+ 	dp->hpd_isr_status = 0;
+ 
+ 	mutex_init(&dp->plugged_lock);
++	mutex_init(&dp->audio_link_lock);
+ 
+ 	rc = msm_dp_display_get_io(dp);
+ 	if (rc)
+@@ -1448,6 +1500,12 @@
+ 	}
+ 
+ 	msm_dp_priv->panel->connector = msm_dp_display->connector;
++	/* An attached sink is not ready for audio until DPU completes a frame. */
++	if (!msm_dp_display->is_edp) {
++		ret = drm_connector_hdmi_audio_link_notify(msm_dp_display->connector, false);
++		if (ret)
++			return ret;
++	}
+ 
+ 	return 0;
+ }
+@@ -1489,8 +1547,10 @@
+ 	}
+ 
+ 	rc = msm_dp_display_enable(dp, dp->panel);
+-	if (rc)
++	if (rc) {
+ 		DRM_ERROR("DP display enable failed, rc=%d\n", rc);
++		return;
++	}
+ 
+ 	rc = msm_dp_display_post_enable(msm_dp_display);
+ 	if (rc) {
+@@ -1521,6 +1581,7 @@
+ 	if (!dp->power_on)
+ 		return;
+ 
++	msm_dp_display_audio_link_disable(msm_dp_display);
+ 	msm_dp_ctrl_push_idle(msm_dp_display->ctrl);
+ }
+ 
+--- a/drivers/gpu/drm/msm/dp/dp_display.h
++++ b/drivers/gpu/drm/msm/dp/dp_display.h
+@@ -17,6 +17,7 @@
+ 	struct drm_connector *connector;
+ 	struct drm_bridge *next_bridge;
+ 	struct drm_bridge *bridge;
++	bool audio_enabled;
+ 	bool power_on;
+ 	unsigned int connector_type;
+ 	bool is_edp;
+@@ -28,6 +29,8 @@
+ int msm_dp_display_get_modes(struct msm_dp *msm_dp_display);
+ bool msm_dp_display_check_video_test(struct msm_dp *msm_dp_display);
+ int msm_dp_display_get_test_bpp(struct msm_dp *msm_dp_display);
++void msm_dp_display_signal_audio_start(struct msm_dp *msm_dp_display);
++void msm_dp_display_signal_audio_complete(struct msm_dp *msm_dp_display);
+ void msm_dp_display_set_psr(struct msm_dp *dp, bool enter);
+ void msm_dp_display_debugfs_init(struct msm_dp *msm_dp_display, struct dentry *dentry, bool is_edp);
+ void msm_dp_display_atomic_post_disable(struct msm_dp *dp_display);
+--- a/drivers/gpu/drm/msm/dp/dp_panel.h
++++ b/drivers/gpu/drm/msm/dp/dp_panel.h
+@@ -101,10 +101,8 @@
+ 
+ u32 msm_dp_stream_reg(enum msm_dp_stream_id id, u32 reg);
+ 
+-struct phy;
+-
+ struct msm_dp_panel *msm_dp_panel_get(struct device *dev, struct drm_dp_aux *aux,
+-			      struct msm_dp_link *link, struct phy *phy,
++			      struct msm_dp_link *link,
+ 			      void __iomem *link_base,
+ 			      void __iomem *mst2link_base,
+ 			      void __iomem *mst3link_base,
+--- a/drivers/media/i2c/imx596.c
++++ b/drivers/media/i2c/imx596.c
+@@ -779,6 +779,7 @@
+ }
+ 
+ static int imx596_set_fmt(struct v4l2_subdev *sd,
++			const struct v4l2_subdev_client_info *ci,
+ 			struct v4l2_subdev_state *state,
+ 			struct v4l2_subdev_format *fmt)
+ {
+@@ -827,7 +828,7 @@
+ 		.format = { .width = 2592, .height = 1952 },
+ 	};
+ 
+-	return imx596_set_fmt(sd, state, &fmt);
++	return imx596_set_fmt(sd, NULL, state, &fmt);
+ }
+ 
+ static int imx596_enum_code(struct v4l2_subdev *sd,
+@@ -853,6 +854,7 @@
+ }
+ 
+ static int imx596_get_selection(struct v4l2_subdev *sd,
++			       const struct v4l2_subdev_client_info *ci,
+ 			       struct v4l2_subdev_state *state,
+ 			       struct v4l2_subdev_selection *sel)
+ {
+--- a/drivers/media/platform/qcom/iris/iris_platform_common.h
++++ b/drivers/media/platform/qcom/iris/iris_platform_common.h
+@@ -67,6 +67,7 @@
+ extern const struct iris_platform_data qcs8300_data;
+ extern const struct iris_platform_data sc7280_data;
+ extern const struct iris_platform_data sm8250_data;
++extern const struct iris_platform_data sm8450_data;
+ extern const struct iris_platform_data sm8550_data;
+ extern const struct iris_platform_data sm8650_data;
+ extern const struct iris_platform_data sm8750_data;
+@@ -348,6 +349,13 @@
+ 	u32 num_vpp_pipe;
+ 	bool no_aon;
+ 	bool no_rpmh;
++	/* Iris2 (SM8450) firmware predates the RESUME reason payload. */
++	bool resume_without_payload;
++	/* Iris2 needs individual reconstruction buffers and secure ARP memory. */
++	bool enc_dpb_per_buffer;
++	bool requires_secure_arp;
++	/* Iris2 encoder DRAIN replies may omit HFI_FW_FLAGS_SUCCESS. */
++	bool enc_drain_no_success;
+ 	u32 wd_intr_mask;
+ 	u32 icc_ib_multiplier;
+ 	u32 max_session_count;
+--- a/drivers/media/platform/qcom/iris/iris_platform_vpu3x.c
++++ b/drivers/media/platform/qcom/iris/iris_platform_vpu3x.c
+@@ -13,6 +13,7 @@
+ #include "iris_vpu_common.h"
+ 
+ #include "iris_platform_qcs8300.h"
++#include "iris_platform_sm8450.h"
+ #include "iris_platform_sm8550.h"
+ #include "iris_platform_sm8650.h"
+ #include "iris_platform_sm8750.h"
+@@ -26,6 +27,12 @@
+ 	.fwname = "qcom/vpu/vpu30_p4_s6.mbn",
+ };
+ 
++static const struct iris_firmware_desc iris_vpu20_p4_gen2_desc = {
++	.firmware_data = &iris_hfi_gen2_data,
++	.get_vpu_buffer_size = iris_vpu_buf_size,
++	.fwname = "qcom/vpu/vpu20_4v.mbn",
++};
++
+ static const struct iris_firmware_desc iris_vpu30_p4_gen2_desc = {
+ 	.firmware_data = &iris_hfi_gen2_data,
+ 	.get_vpu_buffer_size = iris_vpu_buf_size,
+@@ -57,6 +64,17 @@
+ 	V4L2_PIX_FMT_AV1,
+ };
+ 
++/*
++ * SM8450's VPU2 firmware has no AV1 decoder: handing it an AV1 session makes
++ * the firmware raise a system error (0x05000003), which takes the whole VPU
++ * core down, so AV1 must not be advertised as a supported format here.
++ */
++static const u32 iris_fmts_sm8450_dec[] = {
++	V4L2_PIX_FMT_H264,
++	V4L2_PIX_FMT_HEVC,
++	V4L2_PIX_FMT_VP9,
++};
++
+ static const struct icc_info iris_icc_info_vpu3x[] = {
+ 	{ "cpu-cfg",    1000, 1000     },
+ 	{ "video-mem",  1000, 15000000 },
+@@ -123,6 +141,48 @@
+ 	.max_core_mbps = (((3840 * 2176) / 256) * 120),
+ };
+ 
++/*
++ * SM8450 is the first Iris2 generation.  Its HFI packet protocol, register
++ * layout and resource names match the VPU3 path used by SM8550; the signed
++ * firmware and the conservative capability clocks differ.
++ */
++const struct iris_platform_data sm8450_data = {
++	.firmware_desc_gen2 = &iris_vpu20_p4_gen2_desc,
++	.vpu_ops = &iris_vpu3_ops,
++	.icc_tbl = iris_icc_info_vpu3x,
++	.icc_tbl_size = ARRAY_SIZE(iris_icc_info_vpu3x),
++	.clk_rst_tbl = sm8450_clk_reset_table,
++	.clk_rst_tbl_size = ARRAY_SIZE(sm8450_clk_reset_table),
++	.bw_tbl_dec = iris_bw_table_dec_vpu3x,
++	.bw_tbl_dec_size = ARRAY_SIZE(iris_bw_table_dec_vpu3x),
++	.pmdomain_tbl = iris_pmdomain_table_vpu3x,
++	.pmdomain_tbl_size = ARRAY_SIZE(iris_pmdomain_table_vpu3x),
++	.opp_pd_tbl = iris_opp_pd_table_vpu3x,
++	.opp_pd_tbl_size = ARRAY_SIZE(iris_opp_pd_table_vpu3x),
++	.clk_tbl = sm8550_clk_table,
++	.clk_tbl_size = ARRAY_SIZE(sm8550_clk_table),
++	.opp_clk_tbl = iris_opp_clk_table_vpu3x,
++	/* Upper bound of DMA address range */
++	.dma_mask = 0xe0000000 - 1,
++	.inst_iris_fmts = iris_fmts_sm8450_dec,
++	.inst_iris_fmts_size = ARRAY_SIZE(iris_fmts_sm8450_dec),
++	.inst_caps = &platform_inst_cap_sm8450,
++	.slice_caps = &iris_vpu2_vpu3x_slice_caps,
++	.tz_cp_config_data = tz_cp_config_vpu3,
++	.tz_cp_config_data_size = ARRAY_SIZE(tz_cp_config_vpu3),
++	/* Iris2 firmware predates the RESUME reason payload. */
++	.resume_without_payload = true,
++	.enc_dpb_per_buffer = true,
++	.requires_secure_arp = true,
++	.enc_drain_no_success = true,
++	.num_vpp_pipe = 4,
++	.wd_intr_mask = WRAPPER_INTR_STATUS_A2HWD_BMSK,
++	.icc_ib_multiplier = 1,
++	.max_session_count = 16,
++	.max_core_mbpf = ((8192 * 4320) / 256) * 2,
++	.max_core_mbps = ((3840 * 2176) / 256) * 240,
++};
++
+ const struct iris_platform_data sm8550_data = {
+ 	.firmware_desc_gen2 = &iris_vpu30_p4_gen2_desc,
+ 	.vpu_ops = &iris_vpu3_ops,
+--- a/drivers/power/sequencing/core.c
++++ b/drivers/power/sequencing/core.c
+@@ -179,6 +179,7 @@
+  * @list: Siblings on the list of all targets exposed by a power sequencer.
+  * @name: Name of the target.
+  * @unit: Final unit for this target.
++ * @set_retention: Optional change of supply requests for a powered target.
+  * @post_enable: Callback run after the target unit has been enabled, *after*
+  *               the state lock has been released. It's useful for implementing
+  *               boot-up delays without blocking other users from powering up
+@@ -191,6 +192,7 @@
+ 	const char *name;
+ 	struct pwrseq_unit *unit;
+ 	pwrseq_power_state_func post_enable;
++	int (*set_retention)(struct pwrseq_device *pwrseq, bool retain);
+ 	pwrseq_is_controllable_func is_controllable;
+ };
+ 
+@@ -210,6 +212,7 @@
+ 	}
+ 
+ 	target->post_enable = data->post_enable;
++	target->set_retention = data->set_retention;
+ 	target->is_controllable = data->is_controllable;
+ 
+ 	return target;
+@@ -981,6 +984,39 @@
+ EXPORT_SYMBOL_GPL(pwrseq_disable);
+ 
+ /**
++ * pwrseq_set_retention() - Change the supplies for a powered target.
++ * @desc: Target descriptor, possibly separate from its power owner (PCI).
++ * @retain: Release bootstrap requirements after firmware takes over.
++ *
++ * Does not acquire or release a power reference. A target without a
++ * retention callback has identical supply requirements in both modes.
++ *
++ * Return: 0 on success or a negative error code.
++ */
++int pwrseq_set_retention(struct pwrseq_desc *desc, bool retain)
++{
++	struct pwrseq_device *pwrseq;
++
++	if (!desc)
++		return 0;
++
++	pwrseq = desc->pwrseq;
++	guard(rwsem_read)(&pwrseq->rw_lock);
++	if (!device_is_registered(&pwrseq->dev))
++		return -ENODEV;
++
++	if (!desc->target->set_retention)
++		return 0;
++
++	guard(mutex)(&pwrseq->state_lock);
++	if (!desc->target->unit->enable_count)
++		return retain ? 0 : -EHOSTDOWN;
++
++	return desc->target->set_retention(pwrseq, retain);
++}
++EXPORT_SYMBOL_GPL(pwrseq_set_retention);
++
++/**
+  * pwrseq_to_device() - Get the pwrseq device pointer from a descriptor.
+  * @desc: Descriptor referencing the power sequencer.
+  *
+--- a/include/drm/drm_mipi_dsi.h
++++ b/include/drm/drm_mipi_dsi.h
+@@ -86,6 +86,8 @@
+  *     All messages use the same channel and transfer flags. Returns the sum
+  *     of payload lengths, or a negative error; a failed group must not be
+  *     replayed because a prefix may already have reached the peripheral.
++ * @get_refresh_rate: optional query of the host mode selected before panel
++ *     prepare; returns its rounded refresh rate in Hz, or zero if unset.
+  *
+  * DSI packets transmitted by .transfer() are passed in as mipi_dsi_msg
+  * structures. This structure contains information about the type of packet
+@@ -105,6 +107,7 @@
+  * properly enabled.
+  */
+ struct mipi_dsi_host_ops {
++	int (*get_refresh_rate)(struct mipi_dsi_host *host);
+ 	int (*attach)(struct mipi_dsi_host *host,
+ 		      struct mipi_dsi_device *dsi);
+ 	int (*detach)(struct mipi_dsi_host *host,
+@@ -164,6 +167,8 @@
+ 
+ /* Panel coordinates commands and rails with an optional host callback. */
+ #define MIPI_DSI_MODE_PANEL_STAGES	BIT(14)
++/* Panel permits the experimental fixed-clock 120/60 Hz transition. */
++#define MIPI_DSI_MODE_LIVE_VFP		BIT(15)
+ 
+ enum mipi_dsi_pixel_format {
+ 	MIPI_DSI_FMT_RGB888,
+--- a/include/drm/drm_panel.h
++++ b/include/drm/drm_panel.h
+@@ -38,6 +38,7 @@
+ struct drm_bridge;
+ struct drm_connector;
+ struct drm_device;
++struct drm_display_mode;
+ struct drm_panel_follower;
+ struct drm_panel;
+ struct display_timing;
+@@ -160,6 +161,46 @@
+ 	 * This does not intercept userspace brightness adjustments.
+ 	 */
+ 	int (*post_backlight_enable)(struct drm_panel *panel);
++
++	/**
++	 * @recover_touch:
++	 *
++	 * Optional shared-TDDI display recovery after touch calibration fails.
++	 * Called with backlight_lock held, after a completed first frame. It must
++	 * not change DRM power state or call a follower. The caller keeps touch
++	 * IRQs disabled, reloads its firmware afterwards, and always calls
++	 * finish_touch_recovery, including after a partial command error.
++	 */
++	int (*recover_touch)(struct drm_panel *panel);
++
++	/**
++	 * @finish_touch_recovery:
++	 *
++	 * Finish recover_touch with backlight_lock held. @ready reports whether
++	 * touch firmware reached stable normal run. May be called after disable;
++	 * in that case only discard recovery bookkeeping, without hardware I/O.
++	 */
++	void (*finish_touch_recovery)(struct drm_panel *panel, bool ready);
++
++	/**
++	 * @prepare_live_refresh:
++	 * Validate a running-panel refresh change without hardware I/O. Called
++	 * with backlight_lock held; a successful call is paired with bridge
++	 * completion while retaining that lock across the host timing update.
++	 */
++	int (*prepare_live_refresh)(struct drm_panel *panel,
++				    const struct drm_display_mode *old,
++				    const struct drm_display_mode *new);
++	/**
++	 * @apply_live_refresh:
++	 * Program scan commands after host timing submission, before waiting
++	 * for its latch. Host mode caches still describe the old mode. No
++	 * follower or power-state changes. Return errors for a full modeset;
++	 * the caller must not retry a partially transferred command group.
++	 */
++	int (*apply_live_refresh)(struct drm_panel *panel,
++				  const struct drm_display_mode *old,
++				  const struct drm_display_mode *new);
+ };
+ 
+ struct drm_panel_follower_funcs {
+@@ -370,6 +411,8 @@
+ void drm_panel_enable(struct drm_panel *panel);
+ unsigned int drm_panel_get_first_frame_cookie(struct drm_panel *panel);
+ void drm_panel_complete_first_frame(struct drm_panel *panel, unsigned int cookie);
++int drm_panel_recover_touch(struct drm_panel *panel);
++void drm_panel_finish_touch_recovery(struct drm_panel *panel, bool ready);
+ void drm_panel_disable(struct drm_panel *panel);
+ 
+ int drm_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector);
+@@ -434,6 +477,16 @@
+ 
+ #ifdef CONFIG_DRM_PANEL_BRIDGE
+ bool drm_bridge_is_panel(const struct drm_bridge *bridge);
++int drm_panel_bridge_live_refresh_begin(struct drm_bridge *bridge,
++				       const struct drm_display_mode *old,
++				       const struct drm_display_mode *new);
++int drm_panel_bridge_live_refresh_apply(struct drm_bridge *bridge,
++				       const struct drm_display_mode *old,
++				       const struct drm_display_mode *new);
++void drm_panel_bridge_live_refresh_end(struct drm_bridge *bridge);
++unsigned int drm_panel_bridge_get_first_frame_cookie(struct drm_bridge *bridge);
++void drm_panel_bridge_complete_first_frame(struct drm_bridge *bridge,
++					  unsigned int cookie);
+ struct drm_bridge *drm_panel_bridge_add(struct drm_panel *panel);
+ struct drm_bridge *drm_panel_bridge_add_typed(struct drm_panel *panel,
+ 					      u32 connector_type);
+@@ -449,6 +502,28 @@
+ 					 struct drm_panel *panel);
+ struct drm_connector *drm_panel_bridge_connector(struct drm_bridge *bridge);
+ #else
++static inline int drm_panel_bridge_live_refresh_begin(struct drm_bridge *bridge,
++					     const struct drm_display_mode *old,
++					     const struct drm_display_mode *new)
++{
++	return -EOPNOTSUPP;
++}
++static inline int drm_panel_bridge_live_refresh_apply(struct drm_bridge *bridge,
++					   const struct drm_display_mode *old,
++					   const struct drm_display_mode *new)
++{
++	return -EOPNOTSUPP;
++}
++static inline void drm_panel_bridge_live_refresh_end(struct drm_bridge *bridge) {}
++static inline unsigned int
++drm_panel_bridge_get_first_frame_cookie(struct drm_bridge *bridge)
++{
++	return 0;
++}
++static inline void drm_panel_bridge_complete_first_frame(struct drm_bridge *bridge,
++							unsigned int cookie)
++{
++}
+ static inline bool drm_bridge_is_panel(const struct drm_bridge *bridge)
+ {
+ 	return false;
+--- a/include/linux/pwrseq/provider.h
++++ b/include/linux/pwrseq/provider.h
+@@ -42,6 +42,8 @@
+  * @name: Name of the target.
+  * @unit: Final unit that this target must reach in order to be considered
+  *        enabled.
++ * @set_retention: Optional change between bootstrap and firmware-controlled
++ *                 supplies while the target is powered. Runs under the state lock.
+  * @post_enable: Callback run after the target unit has been enabled, *after*
+  *               the state lock has been released. It's useful for implementing
+  *               boot-up delays without blocking other users from powering up
+@@ -55,6 +57,7 @@
+ 	const char *name;
+ 	const struct pwrseq_unit_data *unit;
+ 	pwrseq_power_state_func post_enable;
++	int (*set_retention)(struct pwrseq_device *pwrseq, bool retain);
+ 	pwrseq_is_controllable_func is_controllable;
+ };
+ 
